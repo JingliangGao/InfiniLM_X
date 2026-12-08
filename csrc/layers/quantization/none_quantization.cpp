@@ -81,9 +81,16 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     auto input_contiguous = input->contiguous(runtime);
 
     if (current_layout == WeightLayout::AscendNz) {
+
+// checkout Ascend FRACTAL_NZ weight layout.  JingliangGao 2026/12/07
+#ifdef INFINILM_ENABLE_ASCEND_NZ
         auto output = infinilm::layers::linear::dense_projection_nz(
             runtime, input_contiguous, weight, bias_opt, alpha, output_dtype_);
         return narrow_nz_output(runtime, output, weight);
+#else
+        throw std::runtime_error(
+            "Ascend FRACTAL_NZ weight layout requires an Ascend build of InfiniOps");
+#endif
     }
     if (current_layout == WeightLayout::PackedNd) {
         return infinilm::layers::linear::dense_projection(
@@ -162,6 +169,8 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
                 && dtype_eligible && output_eligible && pending->ndim() == 2
                 && packed_k % 16 == 0 && (packed_n % 16 == 0 || pad_eligible)) {
+
+#ifdef INFINILM_ENABLE_ASCEND_NZ
                 const infinilm::runtime::Tensor *conversion_source = &pending;
                 if (packed_n % 16 != 0) {
                     const size_t padded_n = (packed_n + 15) / 16 * 16;
@@ -178,6 +187,12 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
                 weight_it->second = nz_weight;
                 erase_weight_layout(pending);
                 set_weight_layout(nz_weight, WeightLayout::AscendNz, packed_n);
+#else
+                /* check Ascend FRACTAL_NZ weight layout. JingliangGao 2026/12/08/ */
+                throw std::runtime_error(
+                    "Ascend FRACTAL_NZ weight layout requires an Ascend build of InfiniOps");
+#endif
+
             }
         } catch (...) {
             const auto failure = std::current_exception();
