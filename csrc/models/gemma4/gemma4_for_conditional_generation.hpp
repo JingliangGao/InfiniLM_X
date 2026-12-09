@@ -6,6 +6,7 @@
 #include "../infinilm_model.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_text.hpp"
+#include "gemma4_vision.hpp"
 #include <memory>
 
 namespace infinilm::models::gemma4 {
@@ -14,6 +15,7 @@ class Gemma4Model : public infinilm::weights::ModelWeights {
 public:
     Gemma4Model(infinilm::runtime::Runtime &runtime,
                 const Gemma4TextConfigData &cfg,
+                const Gemma4VisionConfigData &vcfg,
                 const infinilm::engine::distributed::RankInfo &rank,
                 infinilm::backends::AttentionBackend attention_backend);
 
@@ -21,7 +23,11 @@ public:
                                       infinilm::global_state::ForwardContext &forward_context) const;
 
 private:
+    Gemma4TextConfigData cfg_;
+    Gemma4VisionConfigData vcfg_;
     std::shared_ptr<Gemma4TextModel> language_model_;
+    std::shared_ptr<Gemma4VisionModel> vision_tower_;
+    std::shared_ptr<Gemma4MultimodalEmbedder> embed_vision_;
 };
 
 class Gemma4ForConditionalGeneration : public infinilm::InfinilmModel {
@@ -42,6 +48,7 @@ public:
 
 private:
     Gemma4TextConfigData cfg_;
+    Gemma4VisionConfigData vcfg_;
     std::shared_ptr<Gemma4Model> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
     infinilm::runtime::Tensor neg_softcap_;

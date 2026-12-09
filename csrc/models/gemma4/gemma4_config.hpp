@@ -44,6 +44,10 @@ struct Gemma4TextConfigData {
     double final_logit_softcapping{0.0};
     bool tie_word_embeddings{true};
     int64_t pad_token_id{0};
+    int64_t image_token_id{258880};
+    int64_t audio_token_id{258881};
+    int64_t video_token_id{258884};
+    std::string use_bidirectional_attention;
 
     infinilm::runtime::DataType dtype{infinilm::runtime::DataType::kBFloat16};
     Gemma4RopeParams sliding_rope;
@@ -58,7 +62,27 @@ struct Gemma4TextConfigData {
     size_t layer_intermediate_size(size_t layer_idx) const;
 };
 
+struct Gemma4VisionConfigData {
+    bool enabled{false};
+    size_t hidden_size{0};
+    size_t intermediate_size{0};
+    size_t num_hidden_layers{0};
+    size_t num_attention_heads{0};
+    size_t num_key_value_heads{0};
+    size_t head_dim{0};
+    size_t patch_size{16};
+    size_t pooling_kernel_size{3};
+    size_t position_embedding_size{10240};
+    double rms_norm_eps{1e-6};
+    double rope_theta{100.0};
+    bool use_clipped_linears{false};
+    bool standardize{false};
+    infinilm::runtime::DataType dtype{infinilm::runtime::DataType::kBFloat16};
+};
+
 Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfig &model_config);
+
+Gemma4VisionConfigData parse_gemma4_vision_config(const infinilm::config::ModelConfig &model_config);
 
 std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_model_config(
     std::shared_ptr<infinilm::config::ModelConfig> model_config);

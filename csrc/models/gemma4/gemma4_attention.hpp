@@ -8,6 +8,8 @@
 #include "gemma4_config.hpp"
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace infinilm::models::gemma4 {
 
@@ -47,7 +49,8 @@ public:
         const infinilm::runtime::Tensor &position_ids,
         const infinilm::runtime::Tensor &hidden_states,
         const Gemma4RotaryCache &rope_cache,
-        infinilm::global_state::ForwardContext &forward_context) const;
+        infinilm::global_state::ForwardContext &forward_context,
+        const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
 
     size_t layer_idx() const { return layer_idx_; }
     size_t head_dim() const { return head_dim_; }

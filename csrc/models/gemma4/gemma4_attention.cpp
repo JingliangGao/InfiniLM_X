@@ -207,7 +207,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     const infinilm::runtime::Tensor &position_ids,
     const infinilm::runtime::Tensor &hidden_states,
     const Gemma4RotaryCache &rope_cache,
-    infinilm::global_state::ForwardContext &forward_context) const {
+    infinilm::global_state::ForwardContext &forward_context,
+    const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
     auto &runtime = forward_context.require_runtime();
     if (attention_backend_ != infinilm::backends::AttentionBackend::STATIC_ATTN) {
         throw std::runtime_error("Gemma4Attention currently supports STATIC_ATTN (--attn=default)");
@@ -300,17 +301,18 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     auto k_active = k_cache_layer->narrow({{2, kv_start, kv_len}});
     auto v_active = v_cache_layer->narrow({{2, kv_start, kv_len}});
-    if (batch_size > 1) {
-        k_active = k_active->contiguous(runtime);
-        v_active = v_active->contiguous(runtime);
-    }
 
     // 5. QK^T with Gemma 4 scaling = 1.0f
     const size_t ngroup = num_heads_ / num_kv_heads_;
     auto Q = q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)
                  ->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
-    auto K_T = k_active->view({batch_size * num_kv_heads_, kv_len, head_dim_})->permute({0, 2, 1});
-    auto V = v_active->view({batch_size * num_kv_heads_, kv_len, head_dim_});
+    auto K_3d = (batch_size == 1)
+                    ? k_active->squeeze(0)
+                    : k_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
+    auto V = (batch_size == 1)
+                 ? v_active->squeeze(0)
+                 : v_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
+    auto K_T = K_3d->permute({0, 2, 1});
 
     auto attn_shape = Q->shape();
     attn_shape.back() = kv_len;
@@ -348,29 +350,60 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         infinilm::execution::submit<infini::ops::Triu>(
             runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
             mask, diag_hi + 1, mask);
-        infinilm::execution::submit<infini::ops::Tril>(
-            runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
-            attn_softmax, diag_hi, attn_softmax);
-        infinilm::execution::submit<infini::ops::Add>(
-            runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-            attn_softmax, mask, attn_softmax);
 
-        if (is_sliding_ && sliding_window_ > 0) {
-            const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
-            if (diag_low >= -rows + 1) {
-                infinilm::execution::submit<infini::ops::Triu>(
-                    runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
-                    attn_softmax, diag_low + 1, attn_softmax);
-                infinilm::execution::submit<infini::ops::Fill>(
-                    runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-                    mask, -std::numeric_limits<double>::infinity(), mask);
-                infinilm::execution::submit<infini::ops::Tril>(
-                    runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
-                    mask, diag_low, mask);
-                infinilm::execution::submit<infini::ops::Add>(
-                    runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                    attn_softmax, mask, attn_softmax);
+        if (vision_spans.empty()) {
+            infinilm::execution::submit<infini::ops::Tril>(
+                runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
+                attn_softmax, diag_hi, attn_softmax);
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
+                attn_softmax, mask, attn_softmax);
+
+            if (is_sliding_ && sliding_window_ > 0) {
+                const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
+                if (diag_low >= -rows + 1) {
+                    infinilm::execution::submit<infini::ops::Triu>(
+                        runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
+                        attn_softmax, diag_low + 1, attn_softmax);
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                        mask, -std::numeric_limits<double>::infinity(), mask);
+                    infinilm::execution::submit<infini::ops::Tril>(
+                        runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
+                        mask, diag_low, mask);
+                    infinilm::execution::submit<infini::ops::Add>(
+                        runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
+                        attn_softmax, mask, attn_softmax);
+                }
             }
+        } else {
+            if (is_sliding_ && sliding_window_ > 0) {
+                const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
+                if (diag_low >= -rows + 1) {
+                    auto win_mask = infinilm::runtime::Tensor::empty(runtime, {seq_len, kv_len}, attn_softmax->dtype());
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                        win_mask, -std::numeric_limits<double>::infinity(), win_mask);
+                    infinilm::execution::submit<infini::ops::Tril>(
+                        runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
+                        win_mask, diag_low, win_mask);
+                    infinilm::execution::submit<infini::ops::Add>(
+                        runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
+                        mask, win_mask, mask);
+                }
+            }
+            for (const auto &span : vision_spans) {
+                if (span.second > span.first && span.second <= seq_len && cache_pos + span.second <= kv_len) {
+                    const size_t span_len = span.second - span.first;
+                    auto sub_mask = mask->narrow({{0, span.first, span_len}, {1, cache_pos + span.first, span_len}});
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                        sub_mask, 0.0, sub_mask);
+                }
+            }
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
+                attn_softmax, mask, attn_softmax);
         }
     }
     infinilm::execution::submit<infini::ops::Softmax>(

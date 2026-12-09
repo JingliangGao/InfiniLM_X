@@ -9,6 +9,7 @@
 #include "gemma4_attention.hpp"
 #include "gemma4_config.hpp"
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace infinilm::models::gemma4 {
@@ -44,7 +45,8 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         const infinilm::runtime::Tensor &per_layer_input,
         const Gemma4RotaryCache &rope_cache,
-        infinilm::global_state::ForwardContext &forward_context) const;
+        infinilm::global_state::ForwardContext &forward_context,
+        const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
 
 private:
     size_t layer_idx_{0};
@@ -76,6 +78,26 @@ public:
     infinilm::runtime::Tensor forward(
         const infinilm::InfinilmModel::Input &input,
         infinilm::global_state::ForwardContext &forward_context) const;
+
+    infinilm::runtime::Tensor embed_tokens_unscaled(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &input_ids) const;
+
+    infinilm::runtime::Tensor scale_inputs_embeds(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &unscaled_embeds) const;
+
+    infinilm::runtime::Tensor compute_per_layer_inputs(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &input_ids,
+        const infinilm::runtime::Tensor &ple_proj_source) const;
+
+    infinilm::runtime::Tensor forward_from_embeds(
+        const infinilm::runtime::Tensor &position_ids,
+        const infinilm::runtime::Tensor &inputs_embeds,
+        const infinilm::runtime::Tensor &per_layer_inputs,
+        infinilm::global_state::ForwardContext &forward_context,
+        const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
 
 private:
     Gemma4TextConfigData cfg_;

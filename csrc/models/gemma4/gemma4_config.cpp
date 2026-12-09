@@ -159,6 +159,10 @@ Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfi
     cfg.tie_word_embeddings = get_optional<bool>(text, "tie_word_embeddings",
                                                  get_optional<bool>(root, "tie_word_embeddings", true));
     cfg.pad_token_id = get_optional<int64_t>(text, "pad_token_id", 0);
+    cfg.image_token_id = get_optional<int64_t>(root, "image_token_id", 258880);
+    cfg.audio_token_id = get_optional<int64_t>(root, "audio_token_id", 258881);
+    cfg.video_token_id = get_optional<int64_t>(root, "video_token_id", 258884);
+    cfg.use_bidirectional_attention = get_optional<std::string>(text, "use_bidirectional_attention", "");
 
     std::string dtype_str;
     if (text.contains("dtype") && text["dtype"].is_string()) {
@@ -175,6 +179,53 @@ Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfi
     cfg.sliding_rope = parse_rope_params(text, "sliding_attention", 10000.0, "default", 1.0);
     cfg.full_rope = parse_rope_params(text, "full_attention", 1000000.0, "proportional", 0.25);
     return cfg;
+}
+
+Gemma4VisionConfigData parse_gemma4_vision_config(const infinilm::config::ModelConfig &model_config) {
+    const nlohmann::json &root = model_config.get_config_json();
+    Gemma4VisionConfigData vcfg;
+    if (!root.contains("vision_config") || root["vision_config"].is_null() || !root["vision_config"].is_object()) {
+        return vcfg;
+    }
+    const nlohmann::json &vc = root["vision_config"];
+    vcfg.enabled = true;
+    vcfg.hidden_size = get_required<size_t>(vc, "hidden_size", "vision_config");
+    vcfg.intermediate_size = get_required<size_t>(vc, "intermediate_size", "vision_config");
+    vcfg.num_hidden_layers = get_required<size_t>(vc, "num_hidden_layers", "vision_config");
+    vcfg.num_attention_heads = get_required<size_t>(vc, "num_attention_heads", "vision_config");
+    vcfg.num_key_value_heads = get_optional<size_t>(vc, "num_key_value_heads", vcfg.num_attention_heads);
+    vcfg.head_dim = get_optional<size_t>(vc, "head_dim", vcfg.hidden_size / vcfg.num_attention_heads);
+    vcfg.patch_size = get_optional<size_t>(vc, "patch_size", 16);
+    vcfg.pooling_kernel_size = get_optional<size_t>(vc, "pooling_kernel_size", 3);
+    vcfg.position_embedding_size = get_optional<size_t>(vc, "position_embedding_size", 10240);
+    vcfg.rms_norm_eps = get_optional<double>(vc, "rms_norm_eps", 1e-6);
+    vcfg.use_clipped_linears = get_optional<bool>(vc, "use_clipped_linears", false);
+    vcfg.standardize = get_optional<bool>(vc, "standardize", false);
+
+    if (vc.contains("rope_parameters") && vc["rope_parameters"].is_object()) {
+        vcfg.rope_theta = get_optional<double>(vc["rope_parameters"], "rope_theta", 100.0);
+    }
+
+    if (vcfg.hidden_size == 0 || vcfg.intermediate_size == 0 || vcfg.num_hidden_layers == 0
+        || vcfg.num_attention_heads == 0 || vcfg.num_key_value_heads == 0
+        || vcfg.num_attention_heads % vcfg.num_key_value_heads != 0
+        || vcfg.head_dim == 0 || vcfg.head_dim % 4 != 0
+        || vcfg.patch_size == 0 || vcfg.pooling_kernel_size == 0) {
+        throw std::invalid_argument("Gemma4 vision_config has invalid dimensions");
+    }
+
+    std::string dtype_str;
+    if (vc.contains("dtype") && vc["dtype"].is_string()) {
+        dtype_str = vc["dtype"].get<std::string>();
+    } else if (root.contains("dtype") && root["dtype"].is_string()) {
+        dtype_str = root["dtype"].get<std::string>();
+    } else if (root.contains("torch_dtype") && root["torch_dtype"].is_string()) {
+        dtype_str = root["torch_dtype"].get<std::string>();
+    } else {
+        dtype_str = "bfloat16";
+    }
+    vcfg.dtype = parse_dtype(dtype_str);
+    return vcfg;
 }
 
 std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_model_config(

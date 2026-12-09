@@ -5,23 +5,154 @@
 #include "../../global_state/global_state.hpp"
 #include "../models_registry.hpp"
 #include "runtime/runtime.hpp"
+#include <cstring>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace infinilm::models::gemma4 {
+namespace {
+
+std::vector<int64_t> read_i64_tensor(infinilm::runtime::Runtime &runtime,
+                                     const infinilm::runtime::Tensor &t) {
+    auto c = t->contiguous(runtime);
+    std::vector<int64_t> out(c->numel());
+    if (out.empty()) {
+        return out;
+    }
+    if (c->device().type() == infinilm::runtime::Device::Type::kCpu) {
+        std::memcpy(out.data(), c->data(), out.size() * sizeof(int64_t));
+    } else {
+        runtime.memcpyD2H(out.data(), c->data(), out.size() * sizeof(int64_t));
+    }
+    return out;
+}
+
+} // namespace
 
 Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
                          const Gemma4TextConfigData &cfg,
+                         const Gemma4VisionConfigData &vcfg,
                          const infinilm::engine::distributed::RankInfo &rank,
-                         infinilm::backends::AttentionBackend attention_backend) {
+                         infinilm::backends::AttentionBackend attention_backend)
+    : cfg_(cfg), vcfg_(vcfg) {
     language_model_ = this->bind_child(
         "language_model",
-        std::make_shared<Gemma4TextModel>(runtime, cfg, rank, attention_backend));
+        std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend));
+    if (vcfg_.enabled) {
+        vision_tower_ = this->bind_child(
+            "vision_tower",
+            std::make_shared<Gemma4VisionModel>(runtime, vcfg_));
+        embed_vision_ = this->bind_child(
+            "embed_vision",
+            std::make_shared<Gemma4MultimodalEmbedder>(
+                runtime, vcfg_.hidden_size, cfg_.hidden_size, vcfg_.rms_norm_eps, vcfg_.dtype));
+    }
 }
 
 infinilm::runtime::Tensor Gemma4Model::forward(
     const infinilm::InfinilmModel::Input &input,
     infinilm::global_state::ForwardContext &forward_context) const {
-    return language_model_->forward(input, forward_context);
+    if (!input.pixel_values.has_value() || input.pixel_values->empty()) {
+        return language_model_->forward(input, forward_context);
+    }
+    if (!input.input_ids.has_value() || !input.position_ids.has_value()
+        || !input.tgt_sizes.has_value() || !input.image_grid_thw.has_value()
+        || !input.image_bound.has_value()) {
+        throw std::invalid_argument("Gemma4Model multimodal forward requires pixel_values, tgt_sizes, image_grid_thw, and image_bound");
+    }
+
+    const auto &mm_tensors = input.pixel_values.value();
+    const auto &mm_positions = input.tgt_sizes.value();
+    const auto &mm_grids = input.image_grid_thw.value();
+    const auto &mm_bounds = input.image_bound.value();
+    if (mm_tensors.size() != mm_positions.size() || mm_tensors.size() != mm_grids.size()
+        || mm_tensors.size() != mm_bounds.size()) {
+        throw std::invalid_argument("Gemma4Model multimodal input vectors must have equal length");
+    }
+
+    auto &runtime = forward_context.require_runtime();
+    const auto input_ids = input.input_ids.value();
+    const auto id_shape = input_ids->shape();
+    if (id_shape.size() != 2 || id_shape[0] != 1) {
+        throw std::invalid_argument("Gemma4Model multimodal prefill requires [1, seq_len] input_ids");
+    }
+    const size_t seq_len = id_shape[1];
+
+    struct MediaSpan {
+        int64_t modality{0};
+        size_t d1{0};
+        size_t d2{0};
+        size_t start{0};
+        size_t end{0};
+    };
+    std::vector<MediaSpan> spans;
+    spans.reserve(mm_tensors.size());
+    for (size_t i = 0; i < mm_tensors.size(); ++i) {
+        const auto grid = read_i64_tensor(runtime, mm_grids[i]);
+        const auto bound = read_i64_tensor(runtime, mm_bounds[i]);
+        if (grid.size() < 3 || bound.size() < 2) {
+            throw std::invalid_argument("Gemma4Model invalid grid or bound tensor");
+        }
+        if (bound[0] < 0 || bound[1] <= bound[0] || static_cast<size_t>(bound[1]) > seq_len) {
+            throw std::invalid_argument("Gemma4Model multimodal span out of sequence range");
+        }
+        spans.push_back({
+            grid[0],
+            static_cast<size_t>(grid[1]),
+            static_cast<size_t>(grid[2]),
+            static_cast<size_t>(bound[0]),
+            static_cast<size_t>(bound[1]),
+        });
+    }
+
+    auto llm_input_ids = infinilm::runtime::Tensor::empty(runtime, input_ids->shape(), input_ids->dtype());
+    infinilm::execution::submit<infini::ops::Copy>(
+        runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+        input_ids, false, llm_input_ids);
+    for (const auto &s : spans) {
+        auto id_slice = llm_input_ids->narrow({{1, s.start, s.end - s.start}});
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+            id_slice, static_cast<double>(cfg_.pad_token_id), id_slice);
+    }
+
+    auto inputs_embeds = language_model_->scale_inputs_embeds(
+        runtime, language_model_->embed_tokens_unscaled(runtime, llm_input_ids));
+
+    std::vector<std::pair<size_t, size_t>> vision_spans;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto &s = spans[i];
+        const size_t span_len = s.end - s.start;
+        if (s.modality == 1) {
+            if (!vision_tower_ || !embed_vision_) {
+                throw std::runtime_error("Gemma4 image input received but vision_config is disabled");
+            }
+            auto vis_hidden = vision_tower_->forward(runtime, mm_tensors[i], mm_positions[i], s.d1, s.d2);
+            auto vis_emb = embed_vision_->forward(runtime, vis_hidden);
+            if (vis_emb->size(0) != span_len) {
+                throw std::runtime_error("Gemma4 image feature length does not match image token span");
+            }
+            auto dst = inputs_embeds->narrow({{1, s.start, span_len}});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                vis_emb->view({1, span_len, cfg_.hidden_size}), false, dst);
+            if (cfg_.use_bidirectional_attention == "vision") {
+                vision_spans.emplace_back(s.start, s.end);
+            }
+        } else {
+            throw std::runtime_error("Gemma4Model unsupported multimodal modality id: " + std::to_string(s.modality));
+        }
+    }
+
+    infinilm::runtime::Tensor per_layer_inputs;
+    if (cfg_.hidden_size_per_layer_input > 0) {
+        per_layer_inputs = language_model_->compute_per_layer_inputs(
+            runtime, llm_input_ids, inputs_embeds);
+    }
+
+    return language_model_->forward_from_embeds(
+        input.position_ids.value(), inputs_embeds, per_layer_inputs, forward_context, vision_spans);
 }
 
 Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
@@ -33,10 +164,11 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     models::validate_runtime_construction(model_config, runtime, rank);
     model_config_ = model_config;
     cfg_ = parse_gemma4_text_config(*model_config);
+    vcfg_ = parse_gemma4_vision_config(*model_config);
 
     model_ = this->bind_child(
         "model",
-        std::make_shared<Gemma4Model>(runtime, cfg_, rank, attention_backend));
+        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, rank, attention_backend));
     lm_head_ = this->bind_child(
         "lm_head",
         std::make_shared<infinilm::layers::linear::ReplicatedLinear>(

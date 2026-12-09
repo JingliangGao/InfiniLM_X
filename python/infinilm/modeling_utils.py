@@ -1332,7 +1332,7 @@ def _remap_kimi_k3(state_dict, config):
 
 
 def _remap_gemma4(state_dict, config=None, *, defer_tie=False):
-    """Filter unused KV-shared weights (and Milestone-1 non-text towers) for Gemma 4."""
+    """Filter unused KV-shared / Stage-2 audio weights and normalize 0-D scalars for Gemma 4."""
     cfg = config or {}
     text_cfg = cfg.get("text_config", cfg)
     num_layers = int(text_cfg.get("num_hidden_layers", 0))
@@ -1344,19 +1344,25 @@ def _remap_gemma4(state_dict, config=None, *, defer_tie=False):
         for layer_idx in range(first_shared, num_layers)
         for proj in ("k_proj.", "v_proj.", "k_norm.", "v_norm.")
     )
-    mm_drop_prefixes = (
-        "model.vision_tower.",
+    mm_drop_prefixes = [
         "model.audio_tower.",
-        "model.embed_vision.",
         "model.embed_audio.",
-    )
+    ]
+    if not cfg.get("vision_config"):
+        mm_drop_prefixes.extend(["model.vision_tower.", "model.embed_vision."])
+    mm_drop_prefixes = tuple(mm_drop_prefixes)
 
-    remapped = {
-        key: tensor
-        for key, tensor in state_dict.items()
-        if not key.startswith(mm_drop_prefixes)
-        and not key.startswith(shared_drop_prefixes)
-    }
+    remapped = {}
+    for key, tensor in state_dict.items():
+        if key.startswith(mm_drop_prefixes) or key.startswith(shared_drop_prefixes):
+            continue
+        if hasattr(tensor, "shape") and len(tensor.shape) == 0:
+            tensor = (
+                tensor.view((1,))
+                if isinstance(tensor, infinicore.Tensor)
+                else tensor.reshape(1)
+            )
+        remapped[key] = tensor
 
     embed_tokens_key = "model.language_model.embed_tokens.weight"
     if (

@@ -180,13 +180,14 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &per_layer_input,
     const Gemma4RotaryCache &rope_cache,
-    infinilm::global_state::ForwardContext &forward_context) const {
+    infinilm::global_state::ForwardContext &forward_context,
+    const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
     auto &runtime = forward_context.require_runtime();
 
     // 1. Attention block
     auto residual = hidden_states;
     auto h = input_layernorm_->forward(runtime, hidden_states);
-    h = self_attn_->forward(position_ids, h, rope_cache, forward_context);
+    h = self_attn_->forward(position_ids, h, rope_cache, forward_context, vision_spans);
     h = post_attention_layernorm_->forward(runtime, h);
     auto hidden = gpu_add(runtime, residual, h);
 
@@ -274,35 +275,51 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
         cfg_.full_rope.partial_rotary_factor, cfg_.full_rope.factor, cfg_.dtype);
 }
 
-infinilm::runtime::Tensor Gemma4TextModel::forward(
-    const infinilm::InfinilmModel::Input &input,
-    infinilm::global_state::ForwardContext &forward_context) const {
-    auto &runtime = forward_context.require_runtime();
-    const auto input_ids = input.input_ids.value();
-    const auto positions = input.position_ids.value();
+infinilm::runtime::Tensor Gemma4TextModel::embed_tokens_unscaled(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &input_ids) const {
+    return embed_tokens_->forward(runtime, input_ids);
+}
+
+infinilm::runtime::Tensor Gemma4TextModel::scale_inputs_embeds(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &unscaled_embeds) const {
+    return gpu_mul_scalar(runtime, unscaled_embeds, embed_scale_);
+}
+
+infinilm::runtime::Tensor Gemma4TextModel::compute_per_layer_inputs(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &input_ids,
+    const infinilm::runtime::Tensor &ple_proj_source) const {
+    if (cfg_.hidden_size_per_layer_input == 0) {
+        return infinilm::runtime::Tensor{};
+    }
     const auto id_shape = input_ids->shape();
     const size_t batch_size = id_shape[0];
     const size_t seq_len = id_shape[1];
 
-    auto inputs_embeds = embed_tokens_->forward(runtime, input_ids);
-    inputs_embeds = gpu_mul_scalar(runtime, inputs_embeds, embed_scale_);
+    auto ple_tok = embed_tokens_per_layer_->forward(runtime, input_ids);
+    ple_tok = gpu_mul_scalar(runtime, ple_tok, ple_embed_scale_);
+    ple_tok = ple_tok->view({batch_size, seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
 
-    infinilm::runtime::Tensor per_layer_inputs;
-    if (cfg_.hidden_size_per_layer_input > 0) {
-        auto ple_tok = embed_tokens_per_layer_->forward(runtime, input_ids);
-        ple_tok = gpu_mul_scalar(runtime, ple_tok, ple_embed_scale_);
-        ple_tok = ple_tok->view({batch_size, seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
+    auto ple_src = ple_proj_source;
+    auto ple_proj = per_layer_model_projection_->forward(runtime, ple_src);
+    ple_proj = gpu_mul_scalar(runtime, ple_proj, ple_model_proj_scale_);
+    ple_proj = ple_proj->view({batch_size * seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
+    ple_proj = per_layer_projection_norm_->forward(runtime, ple_proj);
+    ple_proj = ple_proj->view({batch_size, seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
 
-        auto ple_proj = per_layer_model_projection_->forward(runtime, inputs_embeds);
-        ple_proj = gpu_mul_scalar(runtime, ple_proj, ple_model_proj_scale_);
-        ple_proj = ple_proj->view({batch_size * seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
-        ple_proj = per_layer_projection_norm_->forward(runtime, ple_proj);
-        ple_proj = ple_proj->view({batch_size, seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
+    auto ple_sum = gpu_add(runtime, ple_proj, ple_tok);
+    return gpu_mul_scalar(runtime, ple_sum, ple_input_scale_);
+}
 
-        auto ple_sum = gpu_add(runtime, ple_proj, ple_tok);
-        per_layer_inputs = gpu_mul_scalar(runtime, ple_sum, ple_input_scale_);
-    }
-
+infinilm::runtime::Tensor Gemma4TextModel::forward_from_embeds(
+    const infinilm::runtime::Tensor &position_ids,
+    const infinilm::runtime::Tensor &inputs_embeds,
+    const infinilm::runtime::Tensor &per_layer_inputs,
+    infinilm::global_state::ForwardContext &forward_context,
+    const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
+    auto &runtime = forward_context.require_runtime();
     auto hidden_states = inputs_embeds;
     for (size_t i = 0; i < cfg_.num_hidden_layers; ++i) {
         infinilm::runtime::Tensor ple_i;
@@ -310,10 +327,21 @@ infinilm::runtime::Tensor Gemma4TextModel::forward(
             ple_i = per_layer_inputs->narrow({{2, i, 1}})->squeeze(2)->contiguous(runtime);
         }
         const auto &rope = cfg_.is_sliding(i) ? *rope_sliding_ : *rope_full_;
-        hidden_states = layers_[i]->forward(positions, hidden_states, ple_i, rope, forward_context);
+        hidden_states = layers_[i]->forward(position_ids, hidden_states, ple_i, rope, forward_context, vision_spans);
     }
-
     return norm_->forward(runtime, hidden_states);
+}
+
+infinilm::runtime::Tensor Gemma4TextModel::forward(
+    const infinilm::InfinilmModel::Input &input,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    auto &runtime = forward_context.require_runtime();
+    const auto input_ids = input.input_ids.value();
+    const auto positions = input.position_ids.value();
+
+    auto inputs_embeds = scale_inputs_embeds(runtime, embed_tokens_unscaled(runtime, input_ids));
+    auto per_layer_inputs = compute_per_layer_inputs(runtime, input_ids, inputs_embeds);
+    return forward_from_embeds(positions, inputs_embeds, per_layer_inputs, forward_context);
 }
 
 } // namespace infinilm::models::gemma4

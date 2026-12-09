@@ -18,6 +18,8 @@ def _e2b_model_dir():
 
 
 def test_gemma4_remapper_registered():
+    import torch
+
     assert _WEIGHT_REMAPPER.get("gemma4") is _remap_gemma4
     sample = {
         "model.language_model.embed_tokens.weight": "emb",
@@ -26,14 +28,15 @@ def test_gemma4_remapper_registered():
         "model.language_model.layers.15.self_attn.v_proj.weight": "v15",
         "model.language_model.layers.15.self_attn.k_norm.weight": "kn15",
         "model.vision_tower.patch_embedder.input_proj.weight": "vis",
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min": torch.tensor(-1.0),
         "model.audio_tower.output_proj.weight": "aud",
     }
-    cfg = {
+    cfg_no_vis = {
         "model_type": "gemma4",
         "tie_word_embeddings": True,
         "text_config": {"num_hidden_layers": 35, "num_kv_shared_layers": 20},
     }
-    remapped = _remap_gemma4(sample, cfg, defer_tie=False)
+    remapped = _remap_gemma4(sample, cfg_no_vis, defer_tie=False)
     assert "model.language_model.embed_tokens.weight" in remapped
     assert "model.language_model.layers.0.self_attn.k_proj.weight" in remapped
     assert remapped["lm_head.weight"] == "emb"
@@ -42,6 +45,15 @@ def test_gemma4_remapper_registered():
     assert "model.language_model.layers.15.self_attn.k_norm.weight" not in remapped
     assert "model.vision_tower.patch_embedder.input_proj.weight" not in remapped
     assert "model.audio_tower.output_proj.weight" not in remapped
+
+    cfg_vis = {
+        **cfg_no_vis,
+        "vision_config": {"hidden_size": 768},
+    }
+    remapped_vis = _remap_gemma4(sample, cfg_vis, defer_tie=False)
+    assert remapped_vis["model.vision_tower.patch_embedder.input_proj.weight"] == "vis"
+    assert tuple(remapped_vis["model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min"].shape) == (1,)
+    assert "model.audio_tower.output_proj.weight" not in remapped_vis
 
 
 def test_gemma4_e2b_config_and_processor():
