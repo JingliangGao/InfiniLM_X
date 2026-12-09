@@ -1,0 +1,66 @@
+#pragma once
+
+#include "../../config/model_config.hpp"
+#include <memory>
+#include <runtime/dtype.hpp>
+#include <string>
+#include <vector>
+
+namespace infinilm::models::gemma4 {
+
+struct Gemma4RopeParams {
+    double theta{10000.0};
+    std::string rope_type{"default"};
+    double partial_rotary_factor{1.0};
+    double factor{1.0};
+};
+
+struct Gemma4TextConfigData {
+    size_t num_hidden_layers{0};
+    size_t hidden_size{0};
+    size_t intermediate_size{0};
+    size_t vocab_size{0};
+    size_t max_position_embeddings{0};
+    double rms_norm_eps{1e-6};
+
+    size_t num_attention_heads{0};
+    size_t num_key_value_heads{0};
+    size_t head_dim{0};
+    size_t global_head_dim{0};
+    bool attention_k_eq_v{false};
+    size_t num_global_key_value_heads{0};
+    bool attention_bias{false};
+
+    std::vector<std::string> layer_types;
+    size_t sliding_window{512};
+
+    size_t num_kv_shared_layers{0};
+    size_t first_kv_shared_layer_idx{0};
+    bool use_double_wide_mlp{false};
+
+    size_t hidden_size_per_layer_input{0};
+    size_t vocab_size_per_layer_input{0};
+
+    double final_logit_softcapping{0.0};
+    bool tie_word_embeddings{true};
+    int64_t pad_token_id{0};
+
+    infinilm::runtime::DataType dtype{infinilm::runtime::DataType::kBFloat16};
+    Gemma4RopeParams sliding_rope;
+    Gemma4RopeParams full_rope;
+
+    bool is_sliding(size_t layer_idx) const;
+    bool is_kv_shared(size_t layer_idx) const;
+    size_t kv_source_layer(size_t layer_idx) const;
+    size_t layer_head_dim(size_t layer_idx) const;
+    bool layer_use_k_eq_v(size_t layer_idx) const;
+    size_t layer_num_kv_heads(size_t layer_idx) const;
+    size_t layer_intermediate_size(size_t layer_idx) const;
+};
+
+Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfig &model_config);
+
+std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_model_config(
+    std::shared_ptr<infinilm::config::ModelConfig> model_config);
+
+} // namespace infinilm::models::gemma4

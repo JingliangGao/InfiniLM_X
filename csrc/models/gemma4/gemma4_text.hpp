@@ -1,0 +1,99 @@
+#pragma once
+
+#include "../../backends/attention_backends.hpp"
+#include "../../global_state/forward_context.hpp"
+#include "../../layers/embedding/embedding.hpp"
+#include "../../layers/linear/linear.hpp"
+#include "../../layers/normalization/rmsnorm.hpp"
+#include "../../weights/weights.hpp"
+#include "gemma4_attention.hpp"
+#include "gemma4_config.hpp"
+#include <memory>
+#include <vector>
+
+namespace infinilm::models::gemma4 {
+
+class Gemma4MLP : public infinilm::weights::ModelWeights {
+public:
+    Gemma4MLP(infinilm::runtime::Runtime &runtime,
+              const Gemma4TextConfigData &cfg,
+              size_t layer_idx,
+              const infinilm::engine::distributed::RankInfo &rank_info);
+
+    infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
+                                      const infinilm::runtime::Tensor &hidden_states) const;
+
+private:
+    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> gate_proj_;
+    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> up_proj_;
+    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> down_proj_;
+};
+
+class Gemma4DecoderLayer : public infinilm::weights::ModelWeights {
+public:
+    Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
+                       const Gemma4TextConfigData &cfg,
+                       size_t layer_idx,
+                       const infinilm::engine::distributed::RankInfo &rank_info,
+                       infinilm::backends::AttentionBackend attention_backend);
+
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
+    infinilm::runtime::Tensor forward(
+        const infinilm::runtime::Tensor &position_ids,
+        const infinilm::runtime::Tensor &hidden_states,
+        const infinilm::runtime::Tensor &per_layer_input,
+        const Gemma4RotaryCache &rope_cache,
+        infinilm::global_state::ForwardContext &forward_context) const;
+
+private:
+    size_t layer_idx_{0};
+    size_t hidden_size_{0};
+    size_t ple_dim_{0};
+    double layer_scalar_val_{1.0};
+
+    std::shared_ptr<Gemma4Attention> self_attn_;
+    std::shared_ptr<Gemma4MLP> mlp_;
+    std::shared_ptr<infinilm::layers::RMSNorm> input_layernorm_;
+    std::shared_ptr<infinilm::layers::RMSNorm> post_attention_layernorm_;
+    std::shared_ptr<infinilm::layers::RMSNorm> pre_feedforward_layernorm_;
+    std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_;
+
+    infinilm::weights::Weight layer_scalar_;
+
+    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> per_layer_input_gate_;
+    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> per_layer_projection_;
+    std::shared_ptr<infinilm::layers::RMSNorm> post_per_layer_input_norm_;
+};
+
+class Gemma4TextModel : public infinilm::weights::ModelWeights {
+public:
+    Gemma4TextModel(infinilm::runtime::Runtime &runtime,
+                    const Gemma4TextConfigData &cfg,
+                    const infinilm::engine::distributed::RankInfo &rank_info,
+                    infinilm::backends::AttentionBackend attention_backend);
+
+    infinilm::runtime::Tensor forward(
+        const infinilm::InfinilmModel::Input &input,
+        infinilm::global_state::ForwardContext &forward_context) const;
+
+private:
+    Gemma4TextConfigData cfg_;
+    double embed_scale_{1.0};
+    double ple_embed_scale_{1.0};
+    double ple_model_proj_scale_{1.0};
+    double ple_input_scale_{1.0};
+
+    std::shared_ptr<infinilm::layers::Embedding> embed_tokens_;
+    std::vector<std::shared_ptr<Gemma4DecoderLayer>> layers_;
+    std::shared_ptr<infinilm::layers::RMSNorm> norm_;
+
+    std::shared_ptr<infinilm::layers::Embedding> embed_tokens_per_layer_;
+    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> per_layer_model_projection_;
+    std::shared_ptr<infinilm::layers::RMSNorm> per_layer_projection_norm_;
+
+    std::shared_ptr<Gemma4RotaryCache> rope_sliding_;
+    std::shared_ptr<Gemma4RotaryCache> rope_full_;
+};
+
+} // namespace infinilm::models::gemma4
