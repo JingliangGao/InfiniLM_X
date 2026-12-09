@@ -4,6 +4,7 @@
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../infinilm_model.hpp"
+#include "gemma4_audio.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_text.hpp"
 #include "gemma4_vision.hpp"
@@ -16,18 +17,24 @@ public:
     Gemma4Model(infinilm::runtime::Runtime &runtime,
                 const Gemma4TextConfigData &cfg,
                 const Gemma4VisionConfigData &vcfg,
+                const Gemma4AudioConfigData &acfg,
                 const infinilm::engine::distributed::RankInfo &rank,
                 infinilm::backends::AttentionBackend attention_backend);
 
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
                                       infinilm::global_state::ForwardContext &forward_context) const;
 
+    infinilm::runtime::Tensor embed_tokens_weight() const { return language_model_->embed_tokens_weight(); }
+
 private:
     Gemma4TextConfigData cfg_;
     Gemma4VisionConfigData vcfg_;
+    Gemma4AudioConfigData acfg_;
     std::shared_ptr<Gemma4TextModel> language_model_;
     std::shared_ptr<Gemma4VisionModel> vision_tower_;
     std::shared_ptr<Gemma4MultimodalEmbedder> embed_vision_;
+    std::shared_ptr<Gemma4AudioModel> audio_tower_;
+    std::shared_ptr<Gemma4MultimodalEmbedder> embed_audio_;
 };
 
 class Gemma4ForConditionalGeneration : public infinilm::InfinilmModel {
@@ -49,6 +56,7 @@ public:
 private:
     Gemma4TextConfigData cfg_;
     Gemma4VisionConfigData vcfg_;
+    Gemma4AudioConfigData acfg_;
     std::shared_ptr<Gemma4Model> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
     infinilm::runtime::Tensor neg_softcap_;

@@ -1344,10 +1344,9 @@ def _remap_gemma4(state_dict, config=None, *, defer_tie=False):
         for layer_idx in range(first_shared, num_layers)
         for proj in ("k_proj.", "v_proj.", "k_norm.", "v_norm.")
     )
-    mm_drop_prefixes = [
-        "model.audio_tower.",
-        "model.embed_audio.",
-    ]
+    mm_drop_prefixes = []
+    if not cfg.get("audio_config"):
+        mm_drop_prefixes.extend(["model.audio_tower.", "model.embed_audio."])
     if not cfg.get("vision_config"):
         mm_drop_prefixes.extend(["model.vision_tower.", "model.embed_vision."])
     mm_drop_prefixes = tuple(mm_drop_prefixes)

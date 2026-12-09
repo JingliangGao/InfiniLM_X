@@ -99,6 +99,8 @@ public:
         infinilm::global_state::ForwardContext &forward_context,
         const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
 
+    infinilm::runtime::Tensor embed_tokens_weight() const { return embed_tokens_->weight(); }
+
 private:
     Gemma4TextConfigData cfg_;
     double embed_scale_{1.0};

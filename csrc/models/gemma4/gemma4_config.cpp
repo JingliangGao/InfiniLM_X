@@ -228,6 +228,51 @@ Gemma4VisionConfigData parse_gemma4_vision_config(const infinilm::config::ModelC
     return vcfg;
 }
 
+Gemma4AudioConfigData parse_gemma4_audio_config(const infinilm::config::ModelConfig &model_config) {
+    const nlohmann::json &root = model_config.get_config_json();
+    Gemma4AudioConfigData acfg;
+    if (!root.contains("audio_config") || root["audio_config"].is_null() || !root["audio_config"].is_object()) {
+        return acfg;
+    }
+    const nlohmann::json &ac = root["audio_config"];
+    acfg.enabled = true;
+    acfg.hidden_size = get_required<size_t>(ac, "hidden_size", "audio_config");
+    acfg.num_hidden_layers = get_required<size_t>(ac, "num_hidden_layers", "audio_config");
+    acfg.num_attention_heads = get_required<size_t>(ac, "num_attention_heads", "audio_config");
+    acfg.output_proj_dims = get_optional<size_t>(ac, "output_proj_dims", acfg.hidden_size);
+    acfg.conv_kernel_size = get_optional<size_t>(ac, "conv_kernel_size", 5);
+    acfg.attention_chunk_size = get_optional<size_t>(ac, "attention_chunk_size", 12);
+    acfg.attention_context_left = get_optional<size_t>(ac, "attention_context_left", 13);
+    acfg.attention_context_right = get_optional<size_t>(ac, "attention_context_right", 0);
+    acfg.attention_logit_cap = get_optional<double>(ac, "attention_logit_cap", 50.0);
+    acfg.attention_invalid_logits_value = get_optional<double>(ac, "attention_invalid_logits_value", -1e9);
+    acfg.residual_weight = get_optional<double>(ac, "residual_weight", 0.5);
+    acfg.rms_norm_eps = get_optional<double>(ac, "rms_norm_eps", 1e-6);
+    acfg.subsampling_conv_channels = get_optional<std::vector<size_t>>(
+        ac, "subsampling_conv_channels", std::vector<size_t>{128, 32});
+    acfg.use_clipped_linears = get_optional<bool>(ac, "use_clipped_linears", true);
+
+    if (acfg.hidden_size == 0 || acfg.num_hidden_layers == 0 || acfg.num_attention_heads == 0
+        || acfg.hidden_size % acfg.num_attention_heads != 0
+        || acfg.subsampling_conv_channels.size() != 2
+        || acfg.attention_chunk_size == 0 || acfg.attention_context_left == 0) {
+        throw std::invalid_argument("Gemma4 audio_config has invalid dimensions");
+    }
+
+    std::string dtype_str;
+    if (ac.contains("dtype") && ac["dtype"].is_string()) {
+        dtype_str = ac["dtype"].get<std::string>();
+    } else if (root.contains("dtype") && root["dtype"].is_string()) {
+        dtype_str = root["dtype"].get<std::string>();
+    } else if (root.contains("torch_dtype") && root["torch_dtype"].is_string()) {
+        dtype_str = root["torch_dtype"].get<std::string>();
+    } else {
+        dtype_str = "bfloat16";
+    }
+    acfg.dtype = parse_dtype(dtype_str);
+    return acfg;
+}
+
 std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_model_config(
     std::shared_ptr<infinilm::config::ModelConfig> model_config) {
     if (!model_config) {

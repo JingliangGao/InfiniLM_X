@@ -80,9 +80,30 @@ struct Gemma4VisionConfigData {
     infinilm::runtime::DataType dtype{infinilm::runtime::DataType::kBFloat16};
 };
 
+struct Gemma4AudioConfigData {
+    bool enabled{false};
+    size_t hidden_size{1024};
+    size_t num_hidden_layers{12};
+    size_t num_attention_heads{8};
+    size_t output_proj_dims{1536};
+    size_t conv_kernel_size{5};
+    size_t attention_chunk_size{12};
+    size_t attention_context_left{13};
+    size_t attention_context_right{0};
+    double attention_logit_cap{50.0};
+    double attention_invalid_logits_value{-1e9};
+    double residual_weight{0.5};
+    double rms_norm_eps{1e-6};
+    std::vector<size_t> subsampling_conv_channels{128, 32};
+    bool use_clipped_linears{true};
+    infinilm::runtime::DataType dtype{infinilm::runtime::DataType::kBFloat16};
+};
+
 Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfig &model_config);
 
 Gemma4VisionConfigData parse_gemma4_vision_config(const infinilm::config::ModelConfig &model_config);
+
+Gemma4AudioConfigData parse_gemma4_audio_config(const infinilm::config::ModelConfig &model_config);
 
 std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_model_config(
     std::shared_ptr<infinilm::config::ModelConfig> model_config);

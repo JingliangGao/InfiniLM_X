@@ -3,6 +3,7 @@
 #include "../../cache/kv_cache.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/global_state.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../models_registry.hpp"
 #include "runtime/runtime.hpp"
 #include <cstring>
@@ -33,9 +34,10 @@ std::vector<int64_t> read_i64_tensor(infinilm::runtime::Runtime &runtime,
 Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
                          const Gemma4TextConfigData &cfg,
                          const Gemma4VisionConfigData &vcfg,
+                         const Gemma4AudioConfigData &acfg,
                          const infinilm::engine::distributed::RankInfo &rank,
                          infinilm::backends::AttentionBackend attention_backend)
-    : cfg_(cfg), vcfg_(vcfg) {
+    : cfg_(cfg), vcfg_(vcfg), acfg_(acfg) {
     language_model_ = this->bind_child(
         "language_model",
         std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend));
@@ -47,6 +49,15 @@ Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
             "embed_vision",
             std::make_shared<Gemma4MultimodalEmbedder>(
                 runtime, vcfg_.hidden_size, cfg_.hidden_size, vcfg_.rms_norm_eps, vcfg_.dtype));
+    }
+    if (acfg_.enabled) {
+        audio_tower_ = this->bind_child(
+            "audio_tower",
+            std::make_shared<Gemma4AudioModel>(runtime, acfg_));
+        embed_audio_ = this->bind_child(
+            "embed_audio",
+            std::make_shared<Gemma4MultimodalEmbedder>(
+                runtime, acfg_.output_proj_dims, cfg_.hidden_size, acfg_.rms_norm_eps, acfg_.dtype));
     }
 }
 
@@ -140,6 +151,20 @@ infinilm::runtime::Tensor Gemma4Model::forward(
             if (cfg_.use_bidirectional_attention == "vision") {
                 vision_spans.emplace_back(s.start, s.end);
             }
+        } else if (s.modality == 2) {
+            if (!audio_tower_ || !embed_audio_) {
+                throw std::runtime_error("Gemma4 audio input received but audio_config is disabled");
+            }
+            auto aud_hidden = audio_tower_->forward(runtime, mm_tensors[i], s.d1);
+            auto aud_emb = embed_audio_->forward(runtime, aud_hidden);
+            if (aud_emb->size(0) != span_len) {
+                throw std::runtime_error("Gemma4 audio feature length (" + std::to_string(aud_emb->size(0))
+                                         + ") does not match audio token span (" + std::to_string(span_len) + ")");
+            }
+            auto dst = inputs_embeds->narrow({{1, s.start, span_len}});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                aud_emb->view({1, span_len, cfg_.hidden_size}), false, dst);
         } else {
             throw std::runtime_error("Gemma4Model unsupported multimodal modality id: " + std::to_string(s.modality));
         }
@@ -165,14 +190,17 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     model_config_ = model_config;
     cfg_ = parse_gemma4_text_config(*model_config);
     vcfg_ = parse_gemma4_vision_config(*model_config);
+    acfg_ = parse_gemma4_audio_config(*model_config);
 
     model_ = this->bind_child(
         "model",
-        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, rank, attention_backend));
-    lm_head_ = this->bind_child(
-        "lm_head",
-        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, cfg_.hidden_size, cfg_.vocab_size, false, cfg_.dtype));
+        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend));
+    if (!cfg_.tie_word_embeddings) {
+        lm_head_ = this->bind_child(
+            "lm_head",
+            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                runtime, cfg_.hidden_size, cfg_.vocab_size, false, cfg_.dtype));
+    }
 
     if (cfg_.final_logit_softcapping > 0.0) {
         neg_softcap_ = infinilm::runtime::Tensor::empty(runtime, {1}, cfg_.dtype);
@@ -221,7 +249,11 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
         }
     }
 
-    auto logits = lm_head_->forward(runtime, lm_head_input);
+    auto logits = lm_head_
+                      ? lm_head_->forward(runtime, lm_head_input)
+                      : infinilm::layers::linear::dense_projection(
+                            runtime, lm_head_input, model_->embed_tokens_weight(),
+                            std::nullopt, 1.0F, std::nullopt, false);
     if (cfg_.final_logit_softcapping > 0.0) {
         const double cap = cfg_.final_logit_softcapping;
         auto scaled = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());

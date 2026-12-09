@@ -55,6 +55,13 @@ def test_gemma4_remapper_registered():
     assert tuple(remapped_vis["model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min"].shape) == (1,)
     assert "model.audio_tower.output_proj.weight" not in remapped_vis
 
+    cfg_aud = {
+        **cfg_vis,
+        "audio_config": {"hidden_size": 1024},
+    }
+    remapped_aud = _remap_gemma4(sample, cfg_aud, defer_tie=False)
+    assert remapped_aud["model.audio_tower.output_proj.weight"] == "aud"
+
 
 def test_gemma4_e2b_config_and_processor():
     model_dir = _e2b_model_dir()

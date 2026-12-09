@@ -12,23 +12,34 @@ from .basic_llm_processor import BasicLLMProcessor
 class Gemma4Processor(BasicLLMProcessor):
     def __init__(self, model_dir_path: str):
         self.pixel_values_dtype = None
+        self.audio_features_dtype = None
         self.image_token_id = 258880
+        self.audio_token_id = 258881
 
         config_path = os.path.join(model_dir_path, "config.json")
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             self.image_token_id = int(cfg.get("image_token_id", 258880))
-            dtype_name = (
+            self.audio_token_id = int(cfg.get("audio_token_id", 258881))
+            import torch
+
+            vis_dtype_name = (
                 (cfg.get("vision_config") or {}).get("dtype")
                 or cfg.get("dtype")
                 or cfg.get("torch_dtype")
                 or cfg.get("text_config", {}).get("dtype")
             )
-            if dtype_name is not None:
-                import torch
-
-                self.pixel_values_dtype = getattr(torch, str(dtype_name))
+            if vis_dtype_name is not None:
+                self.pixel_values_dtype = getattr(torch, str(vis_dtype_name))
+            aud_dtype_name = (
+                (cfg.get("audio_config") or {}).get("dtype")
+                or cfg.get("dtype")
+                or cfg.get("torch_dtype")
+                or cfg.get("text_config", {}).get("dtype")
+            )
+            if aud_dtype_name is not None:
+                self.audio_features_dtype = getattr(torch, str(aud_dtype_name))
 
         try:
             self.processor = AutoProcessor.from_pretrained(
@@ -43,6 +54,9 @@ class Gemma4Processor(BasicLLMProcessor):
         tok_img_id = getattr(self.tokenizer, "image_token_id", None)
         if tok_img_id is not None:
             self.image_token_id = int(tok_img_id)
+        tok_aud_id = getattr(self.tokenizer, "audio_token_id", None)
+        if tok_aud_id is not None:
+            self.audio_token_id = int(tok_aud_id)
 
     @staticmethod
     @override
@@ -131,21 +145,22 @@ class Gemma4Processor(BasicLLMProcessor):
             return self.tokenizer(
                 prompt, return_tensors=return_tensors, add_special_tokens=False
             )
-        if videos or audios:
+        if videos:
             raise NotImplementedError(
-                "Gemma4Processor currently supports text and image inputs only"
+                "Gemma4Processor currently supports text, image, and audio inputs only"
             )
         if self.processor is None:
             raise RuntimeError("Gemma4 multimodal AutoProcessor is not available")
 
         results = self.processor(
             text=prompt,
-            images=images,
+            images=images if images else None,
+            audio=audios if audios else None,
             return_tensors=return_tensors or "pt",
             add_special_tokens=False,
             **kwargs,
         )
-        self._prepare_image_metadata(results)
+        self._prepare_multimodal_metadata(results)
         return results
 
     def _find_spans(self, token_ids, target_token_id):
@@ -161,48 +176,82 @@ class Gemma4Processor(BasicLLMProcessor):
             spans.append([start, i])
         return spans
 
-    def _prepare_image_metadata(self, processed_inputs: dict) -> None:
-        if "pixel_values" not in processed_inputs or "input_ids" not in processed_inputs:
+    def _prepare_multimodal_metadata(self, processed_inputs: dict) -> None:
+        if "input_ids" not in processed_inputs:
+            return
+        if "pixel_values" not in processed_inputs and "input_features" not in processed_inputs:
             return
         import torch
 
-        pixel_values = processed_inputs["pixel_values"]
-        image_pos = processed_inputs["image_position_ids"]
         input_ids = processed_inputs["input_ids"]
         token_ids = (
             input_ids[0].tolist()
             if isinstance(input_ids, torch.Tensor) and input_ids.ndim == 2
             else (input_ids.tolist() if isinstance(input_ids, torch.Tensor) else input_ids)
         )
-        bounds = self._find_spans(token_ids, self.image_token_id)
 
-        mm_tensors = []
-        mm_positions = []
-        mm_grids = []
-        target_dtype = self.pixel_values_dtype or torch.bfloat16
-        for idx in range(pixel_values.shape[0]):
-            pos = image_pos[idx]
-            valid_mask = (pos[:, 0] >= 0) & (pos[:, 1] >= 0)
-            valid_pos = pos[valid_mask].to(dtype=torch.int64).contiguous()
-            valid_pix = pixel_values[idx][valid_mask].to(dtype=target_dtype).contiguous()
-            patch_w = int(valid_pos[:, 0].max().item()) + 1
-            patch_h = int(valid_pos[:, 1].max().item()) + 1
-            if valid_pos.shape[0] != patch_h * patch_w:
+        entries = []
+        if "pixel_values" in processed_inputs:
+            pixel_values = processed_inputs["pixel_values"]
+            image_pos = processed_inputs["image_position_ids"]
+            img_bounds = self._find_spans(token_ids, self.image_token_id)
+            if pixel_values.shape[0] != len(img_bounds):
                 raise RuntimeError(
-                    f"Gemma4 image valid patches ({valid_pos.shape[0]}) != {patch_h}x{patch_w}"
+                    f"Gemma4 image count ({pixel_values.shape[0]}) != image token spans ({len(img_bounds)})"
                 )
-            mm_tensors.append(valid_pix)
-            mm_positions.append(valid_pos)
-            mm_grids.append(torch.tensor([1, patch_h, patch_w], dtype=torch.int64))
+            vis_dtype = self.pixel_values_dtype or torch.bfloat16
+            for idx in range(pixel_values.shape[0]):
+                pos = image_pos[idx]
+                valid_mask = (pos[:, 0] >= 0) & (pos[:, 1] >= 0)
+                valid_pos = pos[valid_mask].to(dtype=torch.int64).contiguous()
+                valid_pix = pixel_values[idx][valid_mask].to(dtype=vis_dtype).contiguous()
+                patch_w = int(valid_pos[:, 0].max().item()) + 1
+                patch_h = int(valid_pos[:, 1].max().item()) + 1
+                if valid_pos.shape[0] != patch_h * patch_w:
+                    raise RuntimeError(
+                        f"Gemma4 image valid patches ({valid_pos.shape[0]}) != {patch_h}x{patch_w}"
+                    )
+                entries.append(
+                    (
+                        img_bounds[idx],
+                        valid_pix,
+                        valid_pos,
+                        torch.tensor([1, patch_h, patch_w], dtype=torch.int64),
+                    )
+                )
 
-        if len(mm_tensors) != len(bounds):
-            raise RuntimeError(
-                f"Gemma4 image count ({len(mm_tensors)}) != image token spans ({len(bounds)})"
-            )
-        processed_inputs["gemma4_mm_tensors"] = mm_tensors
-        processed_inputs["gemma4_mm_positions"] = mm_positions
-        processed_inputs["gemma4_mm_grids"] = mm_grids
-        processed_inputs["image_bound"] = torch.tensor(bounds, dtype=torch.int64)
+        if "input_features" in processed_inputs:
+            input_features = processed_inputs["input_features"]
+            input_mask = processed_inputs["input_features_mask"]
+            aud_bounds = self._find_spans(token_ids, self.audio_token_id)
+            if input_features.shape[0] != len(aud_bounds):
+                raise RuntimeError(
+                    f"Gemma4 audio count ({input_features.shape[0]}) != audio token spans ({len(aud_bounds)})"
+                )
+            aud_dtype = self.audio_features_dtype or torch.bfloat16
+            for idx in range(input_features.shape[0]):
+                mask = input_mask[idx].to(dtype=torch.bool)
+                valid_mel = int(mask.sum().item())
+                feat = input_features[idx].to(dtype=aud_dtype).contiguous()
+                entries.append(
+                    (
+                        aud_bounds[idx],
+                        feat,
+                        mask.to(dtype=torch.int64).contiguous(),
+                        torch.tensor(
+                            [2, valid_mel, aud_bounds[idx][1] - aud_bounds[idx][0]],
+                            dtype=torch.int64,
+                        ),
+                    )
+                )
+
+        entries.sort(key=lambda item: item[0][0])
+        processed_inputs["gemma4_mm_tensors"] = [e[1] for e in entries]
+        processed_inputs["gemma4_mm_positions"] = [e[2] for e in entries]
+        processed_inputs["gemma4_mm_grids"] = [e[3] for e in entries]
+        processed_inputs["image_bound"] = torch.tensor(
+            [e[0] for e in entries], dtype=torch.int64
+        )
 
     @override
     def build_model_inputs(
@@ -290,13 +339,27 @@ class Gemma4Processor(BasicLLMProcessor):
     ):
         mm_token_index_list = []
         image_ids = image_ids or []
-        spans = self._find_spans(prompt_token_ids, self.image_token_id)
-        if len(spans) != len(image_ids):
+        audio_ids = audio_ids or []
+
+        img_spans = self._find_spans(prompt_token_ids, self.image_token_id)
+        if len(img_spans) != len(image_ids):
             raise RuntimeError(
-                f"Gemma4 image token span count ({len(spans)}) != image_ids ({len(image_ids)})"
+                f"Gemma4 image token span count ({len(img_spans)}) != image_ids ({len(image_ids)})"
             )
-        for (start, end), img_id in zip(spans, image_ids):
+        for (start, end), img_id in zip(img_spans, image_ids):
             mm_token_index_list.append(
                 {"start_index": start, "end_index": end - 1, "identifier": img_id}
             )
+
+        aud_spans = self._find_spans(prompt_token_ids, self.audio_token_id)
+        if len(aud_spans) != len(audio_ids):
+            raise RuntimeError(
+                f"Gemma4 audio token span count ({len(aud_spans)}) != audio_ids ({len(audio_ids)})"
+            )
+        for (start, end), aud_id in zip(aud_spans, audio_ids):
+            mm_token_index_list.append(
+                {"start_index": start, "end_index": end - 1, "identifier": aud_id}
+            )
+
+        mm_token_index_list.sort(key=lambda entry: entry["start_index"])
         return mm_token_index_list
