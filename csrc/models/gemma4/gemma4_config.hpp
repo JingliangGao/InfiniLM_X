@@ -41,6 +41,11 @@ struct Gemma4TextConfigData {
     size_t hidden_size_per_layer_input{0};
     size_t vocab_size_per_layer_input{0};
 
+    bool enable_moe_block{false};
+    size_t num_experts{0};
+    size_t top_k_experts{0};
+    size_t moe_intermediate_size{0};
+
     double final_logit_softcapping{0.0};
     bool tie_word_embeddings{true};
     int64_t pad_token_id{0};

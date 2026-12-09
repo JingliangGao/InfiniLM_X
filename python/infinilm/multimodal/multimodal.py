@@ -114,7 +114,9 @@ def _load_audio(audio_url):
             raise ValueError("Invalid base64 audio data.") from exc
         audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
         subtype = header.split(";")[0].split("/")[-1].lower()
-        suffix = f".{subtype}" if subtype in ("wav", "mp3", "flac", "ogg", "m4a") else ".wav"
+        suffix = (
+            f".{subtype}" if subtype in ("wav", "mp3", "flac", "ogg", "m4a") else ".wav"
+        )
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
             tmp.write(audio_data)
             tmp_path = tmp.name

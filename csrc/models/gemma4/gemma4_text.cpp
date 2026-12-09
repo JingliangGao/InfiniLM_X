@@ -102,7 +102,8 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
                                        infinilm::backends::AttentionBackend attention_backend)
     : layer_idx_(layer_idx),
       hidden_size_(cfg.hidden_size),
-      ple_dim_(cfg.hidden_size_per_layer_input) {
+      ple_dim_(cfg.hidden_size_per_layer_input),
+      enable_moe_block_(cfg.enable_moe_block) {
     self_attn_ = this->bind_child(
         "self_attn",
         std::make_shared<Gemma4Attention>(runtime, cfg, layer_idx, rank_info, attention_backend));
@@ -125,6 +126,20 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
 
     layer_scalar_ = infinilm::weights::Weight(runtime, {1}, cfg.dtype);
     this->bind_weight("layer_scalar", layer_scalar_);
+
+    if (enable_moe_block_) {
+        router_ = this->bind_child("router", std::make_shared<Gemma4TextRouter>(runtime, cfg));
+        experts_ = this->bind_child("experts", std::make_shared<Gemma4TextExperts>(runtime, cfg));
+        post_feedforward_layernorm_1_ = this->bind_child(
+            "post_feedforward_layernorm_1",
+            std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
+        pre_feedforward_layernorm_2_ = this->bind_child(
+            "pre_feedforward_layernorm_2",
+            std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
+        post_feedforward_layernorm_2_ = this->bind_child(
+            "post_feedforward_layernorm_2",
+            std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
+    }
 
     if (ple_dim_ > 0) {
         per_layer_input_gate_ = this->bind_child(
@@ -191,10 +206,20 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     h = post_attention_layernorm_->forward(runtime, h);
     auto hidden = gpu_add(runtime, residual, h);
 
-    // 2. Feed-forward block
+    // 2. Feed-forward block (optionally combined with sparse MoE branch)
     residual = hidden;
     h = pre_feedforward_layernorm_->forward(runtime, hidden);
     h = mlp_->forward(runtime, h);
+    if (enable_moe_block_) {
+        auto h1 = post_feedforward_layernorm_1_->forward(runtime, h);
+        const size_t ntokens = residual->numel() / hidden_size_;
+        auto flat_residual = residual->contiguous(runtime)->view({ntokens, hidden_size_});
+        auto routing = router_->forward(runtime, flat_residual);
+        auto h2_in = pre_feedforward_layernorm_2_->forward(runtime, flat_residual);
+        auto h2 = experts_->forward(runtime, h2_in, routing)->view(residual->shape());
+        h2 = post_feedforward_layernorm_2_->forward(runtime, h2);
+        h = gpu_add(runtime, h1, h2);
+    }
     h = post_feedforward_layernorm_->forward(runtime, h);
     hidden = gpu_add(runtime, residual, h);
 

@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 
 import pytest
-
 from infinilm.llm.llm import LLM, SamplingParams
 
 DEFAULT_E2B_DIR = "/data/models/gemma-4-E2B-it"
@@ -45,7 +44,15 @@ def test_gemma4_e2b_fixed_2_audios():
     try:
         expected_any = {
             "audio-001": ["师傅", "高老庄", "老猪", "包子", "猴哥"],
-            "audio-002": ["klaus", "privilege", "forum", "business", "荣誉", "荣幸", "论坛"],
+            "audio-002": [
+                "klaus",
+                "privilege",
+                "forum",
+                "business",
+                "荣誉",
+                "荣幸",
+                "论坛",
+            ],
         }
         for item in audios:
             aud_file = str((eval_root / item["path"]).resolve())
@@ -61,7 +68,9 @@ def test_gemma4_e2b_fixed_2_audios():
                         }
                     ]
                 ],
-                sampling_params=SamplingParams(max_tokens=128, temperature=0.0, top_k=1),
+                sampling_params=SamplingParams(
+                    max_tokens=128, temperature=0.0, top_k=1
+                ),
                 use_tqdm=False,
             )
             resp = outputs[0].outputs[0].text.strip()

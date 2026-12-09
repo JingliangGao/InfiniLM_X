@@ -155,6 +155,22 @@ Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfi
     cfg.use_double_wide_mlp = get_optional<bool>(text, "use_double_wide_mlp", false);
     cfg.hidden_size_per_layer_input = get_optional<size_t>(text, "hidden_size_per_layer_input", 0);
     cfg.vocab_size_per_layer_input = get_optional<size_t>(text, "vocab_size_per_layer_input", cfg.vocab_size);
+
+    cfg.enable_moe_block = get_optional<bool>(text, "enable_moe_block", false);
+    if (cfg.enable_moe_block) {
+        cfg.num_experts = get_optional<size_t>(text, "num_experts", 0);
+        cfg.top_k_experts = get_optional<size_t>(text, "top_k_experts", 0);
+        if (text.contains("moe_intermediate_size") && !text["moe_intermediate_size"].is_null()) {
+            cfg.moe_intermediate_size = text["moe_intermediate_size"].get<size_t>();
+        } else {
+            cfg.moe_intermediate_size = get_optional<size_t>(text, "expert_intermediate_size", 0);
+        }
+        if (cfg.num_experts == 0 || cfg.top_k_experts == 0 || cfg.moe_intermediate_size == 0
+            || cfg.top_k_experts > cfg.num_experts) {
+            throw std::invalid_argument(
+                "Gemma4 MoE requires positive num_experts, top_k_experts (<= num_experts), and moe_intermediate_size");
+        }
+    }
     cfg.final_logit_softcapping = get_optional<double>(text, "final_logit_softcapping", 0.0);
     cfg.tie_word_embeddings = get_optional<bool>(text, "tie_word_embeddings",
                                                  get_optional<bool>(root, "tie_word_embeddings", true));

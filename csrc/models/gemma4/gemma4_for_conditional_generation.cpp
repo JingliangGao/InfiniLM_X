@@ -250,10 +250,10 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
     }
 
     auto logits = lm_head_
-                      ? lm_head_->forward(runtime, lm_head_input)
-                      : infinilm::layers::linear::dense_projection(
-                            runtime, lm_head_input, model_->embed_tokens_weight(),
-                            std::nullopt, 1.0F, std::nullopt, false);
+                    ? lm_head_->forward(runtime, lm_head_input)
+                    : infinilm::layers::linear::dense_projection(
+                          runtime, lm_head_input, model_->embed_tokens_weight(),
+                          std::nullopt, 1.0F, std::nullopt, false);
     if (cfg_.final_logit_softcapping > 0.0) {
         const double cap = cfg_.final_logit_softcapping;
         auto scaled = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());

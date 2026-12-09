@@ -27,7 +27,7 @@ infinilm::runtime::Tensor gpu_fill_scalar(infinilm::runtime::Runtime &runtime,
 infinilm::runtime::Tensor gpu_fill_shape(infinilm::runtime::Runtime &runtime,
                                          const std::vector<size_t> &shape,
                                          double value,
-                                          infinilm::runtime::DataType dtype) {
+                                         infinilm::runtime::DataType dtype) {
     auto t = infinilm::runtime::Tensor::empty(runtime, shape, dtype);
     infinilm::execution::submit<infini::ops::Fill>(
         runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),

@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 
 import pytest
-
 from infinilm.llm.llm import LLM, SamplingParams
 
 DEFAULT_E2B_DIR = "/data/models/gemma-4-E2B-it"
@@ -60,7 +59,9 @@ def test_gemma4_e2b_fixed_3_images():
                         }
                     ]
                 ],
-                sampling_params=SamplingParams(max_tokens=128, temperature=0.0, top_k=1),
+                sampling_params=SamplingParams(
+                    max_tokens=128, temperature=0.0, top_k=1
+                ),
                 use_tqdm=False,
             )
             resp = outputs[0].outputs[0].text.strip()

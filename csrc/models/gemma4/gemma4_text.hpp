@@ -8,6 +8,7 @@
 #include "../../weights/weights.hpp"
 #include "gemma4_attention.hpp"
 #include "gemma4_config.hpp"
+#include "gemma4_moe.hpp"
 #include <memory>
 #include <utility>
 #include <vector>
@@ -52,6 +53,7 @@ private:
     size_t layer_idx_{0};
     size_t hidden_size_{0};
     size_t ple_dim_{0};
+    bool enable_moe_block_{false};
     double layer_scalar_val_{1.0};
 
     std::shared_ptr<Gemma4Attention> self_attn_;
@@ -60,6 +62,12 @@ private:
     std::shared_ptr<infinilm::layers::RMSNorm> post_attention_layernorm_;
     std::shared_ptr<infinilm::layers::RMSNorm> pre_feedforward_layernorm_;
     std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_;
+
+    std::shared_ptr<Gemma4TextRouter> router_;
+    std::shared_ptr<Gemma4TextExperts> experts_;
+    std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_1_;
+    std::shared_ptr<infinilm::layers::RMSNorm> pre_feedforward_layernorm_2_;
+    std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_2_;
 
     infinilm::weights::Weight layer_scalar_;
 

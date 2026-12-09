@@ -5,9 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
-
 from infinilm.llm.llm import LLM, SamplingParams
-
 
 DEFAULT_E2B_DIR = "/data/models/gemma-4-E2B-it"
 DEFAULT_PROMPTS_JSON = "/data/eval_gemma4/text_prompts.json"
@@ -96,7 +94,9 @@ def test_gemma4_e2b_fixed_20_text_prompts():
         for item in prompts:
             outputs = llm.chat(
                 messages=[[{"role": "user", "content": item["prompt"]}]],
-                sampling_params=SamplingParams(max_tokens=256, temperature=0.0, top_k=1),
+                sampling_params=SamplingParams(
+                    max_tokens=256, temperature=0.0, top_k=1
+                ),
                 use_tqdm=False,
             )
             resp = outputs[0].outputs[0].text

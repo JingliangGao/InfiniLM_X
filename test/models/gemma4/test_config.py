@@ -5,10 +5,8 @@ import os
 from pathlib import Path
 
 import pytest
-
 from infinilm.modeling_utils import _WEIGHT_REMAPPER, _remap_gemma4
 from infinilm.processors import AutoInfinilmProcessor
-
 
 DEFAULT_E2B_DIR = "/data/models/gemma-4-E2B-it"
 
@@ -28,7 +26,9 @@ def test_gemma4_remapper_registered():
         "model.language_model.layers.15.self_attn.v_proj.weight": "v15",
         "model.language_model.layers.15.self_attn.k_norm.weight": "kn15",
         "model.vision_tower.patch_embedder.input_proj.weight": "vis",
-        "model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min": torch.tensor(-1.0),
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min": torch.tensor(
+            -1.0
+        ),
         "model.audio_tower.output_proj.weight": "aud",
     }
     cfg_no_vis = {
@@ -52,7 +52,11 @@ def test_gemma4_remapper_registered():
     }
     remapped_vis = _remap_gemma4(sample, cfg_vis, defer_tie=False)
     assert remapped_vis["model.vision_tower.patch_embedder.input_proj.weight"] == "vis"
-    assert tuple(remapped_vis["model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min"].shape) == (1,)
+    assert tuple(
+        remapped_vis[
+            "model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min"
+        ].shape
+    ) == (1,)
     assert "model.audio_tower.output_proj.weight" not in remapped_vis
 
     cfg_aud = {
@@ -86,3 +90,23 @@ def test_gemma4_e2b_config_and_processor():
     )
     encoded = proc(rendered)
     assert encoded["input_ids"][0] == 2
+
+
+def test_gemma4_26b_moe_config_fields():
+    model_dir = Path(
+        os.environ.get("GEMMA4_26B_MODEL_DIR", "/data/models/gemma-4-26B-A4B-it")
+    )
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.exists():
+        pytest.skip(f"Gemma 4 26B-A4B config not found at {cfg_path}")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["model_type"] == "gemma4"
+    text_cfg = cfg["text_config"]
+    assert text_cfg["enable_moe_block"] is True
+    assert text_cfg["num_experts"] == 128
+    assert text_cfg["top_k_experts"] == 8
+    assert text_cfg["moe_intermediate_size"] == 704
+    assert text_cfg["attention_k_eq_v"] is True
+    assert text_cfg["num_global_key_value_heads"] == 2
+    assert cfg["vision_config"]["standardize"] is True
+    assert cfg["vision_config"]["use_clipped_linears"] is False

@@ -179,7 +179,10 @@ class Gemma4Processor(BasicLLMProcessor):
     def _prepare_multimodal_metadata(self, processed_inputs: dict) -> None:
         if "input_ids" not in processed_inputs:
             return
-        if "pixel_values" not in processed_inputs and "input_features" not in processed_inputs:
+        if (
+            "pixel_values" not in processed_inputs
+            and "input_features" not in processed_inputs
+        ):
             return
         import torch
 
@@ -187,7 +190,9 @@ class Gemma4Processor(BasicLLMProcessor):
         token_ids = (
             input_ids[0].tolist()
             if isinstance(input_ids, torch.Tensor) and input_ids.ndim == 2
-            else (input_ids.tolist() if isinstance(input_ids, torch.Tensor) else input_ids)
+            else (
+                input_ids.tolist() if isinstance(input_ids, torch.Tensor) else input_ids
+            )
         )
 
         entries = []
@@ -204,7 +209,9 @@ class Gemma4Processor(BasicLLMProcessor):
                 pos = image_pos[idx]
                 valid_mask = (pos[:, 0] >= 0) & (pos[:, 1] >= 0)
                 valid_pos = pos[valid_mask].to(dtype=torch.int64).contiguous()
-                valid_pix = pixel_values[idx][valid_mask].to(dtype=vis_dtype).contiguous()
+                valid_pix = (
+                    pixel_values[idx][valid_mask].to(dtype=vis_dtype).contiguous()
+                )
                 patch_w = int(valid_pos[:, 0].max().item()) + 1
                 patch_h = int(valid_pos[:, 1].max().item()) + 1
                 if valid_pos.shape[0] != patch_h * patch_w:
@@ -269,7 +276,12 @@ class Gemma4Processor(BasicLLMProcessor):
             if scheduler_output.is_prefill and scheduler_output.num_requests == 1:
                 self._append_gemma4_mm_inputs(
                     model_inputs,
-                    [(scheduler_output.scheduled_requests[0], scheduler_output.prefix_hit_len)],
+                    [
+                        (
+                            scheduler_output.scheduled_requests[0],
+                            scheduler_output.prefix_hit_len,
+                        )
+                    ],
                 )
             return model_inputs
         if isinstance(scheduler_output, SchedulerOutput):
@@ -307,7 +319,9 @@ class Gemma4Processor(BasicLLMProcessor):
                 continue
             partial = (bounds[:, 0] < num_cached) & (bounds[:, 1] > num_cached)
             if partial.any().item():
-                raise RuntimeError("Gemma4 does not support partially cached multimodal spans")
+                raise RuntimeError(
+                    "Gemma4 does not support partially cached multimodal spans"
+                )
 
             for idx, (pix, pos, grid) in enumerate(
                 zip(
@@ -322,7 +336,9 @@ class Gemma4Processor(BasicLLMProcessor):
                 tgt_sizes.append(infinicore.from_torch(pos.contiguous()))
                 image_grid_thw.append(infinicore.from_torch(grid.contiguous()))
                 image_bound.append(
-                    infinicore.from_torch((bounds[idx] - num_cached).to(torch.int64).contiguous())
+                    infinicore.from_torch(
+                        (bounds[idx] - num_cached).to(torch.int64).contiguous()
+                    )
                 )
                 image_req_ids.append(req_id)
 

@@ -164,8 +164,8 @@ std::vector<float> download_to_f32(infinilm::runtime::Runtime &runtime,
     }
     for (size_t i = 0; i < n; ++i) {
         out[i] = (c->dtype() == infinilm::runtime::DataType::kBFloat16)
-                     ? bf16_to_f32(raw[i])
-                     : f16_to_f32(raw[i]);
+                   ? bf16_to_f32(raw[i])
+                   : f16_to_f32(raw[i]);
     }
     return out;
 }

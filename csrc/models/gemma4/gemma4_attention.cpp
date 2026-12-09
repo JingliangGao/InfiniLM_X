@@ -304,14 +304,13 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     // 5. QK^T with Gemma 4 scaling = 1.0f
     const size_t ngroup = num_heads_ / num_kv_heads_;
-    auto Q = q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)
-                 ->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
+    auto Q = q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
     auto K_3d = (batch_size == 1)
-                    ? k_active->squeeze(0)
-                    : k_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
+                  ? k_active->squeeze(0)
+                  : k_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
     auto V = (batch_size == 1)
-                 ? v_active->squeeze(0)
-                 : v_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
+               ? v_active->squeeze(0)
+               : v_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
     auto K_T = K_3d->permute({0, 2, 1});
 
     auto attn_shape = Q->shape();
