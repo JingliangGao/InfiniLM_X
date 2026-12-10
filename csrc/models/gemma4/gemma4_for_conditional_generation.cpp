@@ -191,6 +191,9 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     cfg_ = parse_gemma4_text_config(*model_config);
     vcfg_ = parse_gemma4_vision_config(*model_config);
     acfg_ = parse_gemma4_audio_config(*model_config);
+    tp_rank_ = rank.tp_rank;
+    tp_size_ = rank.tp_size;
+    tp_comm_ = rank.comm;
 
     model_ = this->bind_child(
         "model",
@@ -249,33 +252,47 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
         }
     }
 
-    auto logits = lm_head_
-                    ? lm_head_->forward(runtime, lm_head_input)
-                    : infinilm::layers::linear::dense_projection(
-                          runtime, lm_head_input, model_->embed_tokens_weight(),
-                          std::nullopt, 1.0F, std::nullopt, false);
-    if (cfg_.final_logit_softcapping > 0.0) {
+    const auto apply_softcap_inplace = [&](infinilm::runtime::Tensor &target) {
+        if (cfg_.final_logit_softcapping <= 0.0) {
+            return;
+        }
         const double cap = cfg_.final_logit_softcapping;
-        auto scaled = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
+        const auto dev_type = runtime.device().type();
         infinilm::execution::submit<infini::ops::Mul>(
-            runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-            logits, 2.0 / cap, scaled);
-
-        auto sig = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
+            runtime, infini::ops::Mul::DefaultConfig(dev_type),
+            target, 2.0 / cap, target);
         infinilm::execution::submit<infini::ops::Sigmoid>(
-            runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()),
-            scaled, sig);
-
-        auto mul_out = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
+            runtime, infini::ops::Sigmoid::DefaultConfig(dev_type),
+            target, target);
         infinilm::execution::submit<infini::ops::Mul>(
-            runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-            sig, 2.0 * cap, mul_out);
-
-        auto capped = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
+            runtime, infini::ops::Mul::DefaultConfig(dev_type),
+            target, 2.0 * cap, target);
         infinilm::execution::submit<infini::ops::Add>(
-            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-            mul_out, neg_softcap_, capped);
-        logits = capped;
+            runtime, infini::ops::Add::DefaultConfig(dev_type),
+            target, neg_softcap_, target);
+    };
+
+    infinilm::runtime::Tensor logits;
+    if (!lm_head_ && cfg_.tie_word_embeddings && tp_size_ > 1 && tp_comm_ != nullptr
+        && cfg_.vocab_size % static_cast<size_t>(tp_size_) == 0
+        && lm_head_input->ndim() == 3 && lm_head_input->size(0) == 1 && lm_head_input->size(1) == 1) {
+        const size_t local_vocab = cfg_.vocab_size / static_cast<size_t>(tp_size_);
+        auto local_w = model_->embed_tokens_weight()->narrow(
+            {{0, static_cast<size_t>(tp_rank_) * local_vocab, local_vocab}});
+        auto local_logits = infinilm::layers::linear::dense_projection(
+            runtime, lm_head_input, local_w,
+            std::nullopt, 1.0F, std::nullopt, false);
+        apply_softcap_inplace(local_logits);
+        logits = infinilm::runtime::Tensor::empty(
+            runtime, {1, 1, cfg_.vocab_size}, local_logits->dtype());
+        infinilm::engine::distributed::allgather_(runtime, logits, local_logits, tp_comm_);
+    } else {
+        logits = lm_head_
+                   ? lm_head_->forward(runtime, lm_head_input)
+                   : infinilm::layers::linear::dense_projection(
+                         runtime, lm_head_input, model_->embed_tokens_weight(),
+                         std::nullopt, 1.0F, std::nullopt, false);
+        apply_softcap_inplace(logits);
     }
 
     return {logits, hidden_states};

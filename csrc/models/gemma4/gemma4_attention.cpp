@@ -63,7 +63,10 @@ Gemma4RotaryCache::Gemma4RotaryCache(infinilm::runtime::Runtime &runtime,
                                      double partial_rotary_factor,
                                      double factor,
                                      infinilm::runtime::DataType dtype)
-    : head_dim_(head_dim), max_seq_len_(max_seq_len), dtype_(dtype) {
+    : head_dim_(head_dim),
+      max_seq_len_(max_seq_len),
+      dtype_(dtype),
+      rope_config_(infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type())) {
     runtime.assertOwnerThread();
     if (head_dim_ == 0 || head_dim_ % 2 != 0 || max_seq_len_ == 0) {
         throw std::invalid_argument("Gemma4RotaryCache requires positive even head_dim and positive max_seq_len");
@@ -132,11 +135,13 @@ void Gemma4RotaryCache::apply_inplace(infinilm::runtime::Runtime &runtime,
     const size_t total_tokens = shape[0] * shape[1];
     auto x_flat = x->is_contiguous() ? x->view({total_tokens, shape[2], shape[3]})
                                      : x->contiguous(runtime)->view({total_tokens, shape[2], shape[3]});
-    auto pos_flat = positions_2d->contiguous(runtime)->view({total_tokens});
+    auto pos_flat = positions_2d->is_contiguous()
+                      ? positions_2d->view({total_tokens})
+                      : positions_2d->contiguous(runtime)->view({total_tokens});
     infinilm::execution::submit<infini::ops::RotaryEmbedding>(
         runtime,
         infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
+        rope_config_,
         pos_flat,
         x_flat,
         std::optional<infinilm::runtime::Tensor>{},
@@ -167,40 +172,83 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
       is_sliding_(cfg.is_sliding(layer_idx)),
       is_kv_shared_(cfg.is_kv_shared(layer_idx)),
       use_k_eq_v_(cfg.layer_use_k_eq_v(layer_idx)),
-      attention_backend_(attention_backend) {
-    if (rank_info.tp_size != 1) {
-        throw std::invalid_argument("Gemma4Attention currently requires tp_size == 1");
+      attention_backend_(attention_backend),
+      rmsnorm_config_(infini::ops::RmsNorm::DefaultConfig(runtime.device().type())),
+      copy_config_(infini::ops::Copy::DefaultConfig(runtime.device().type())),
+      softmax_config_(infini::ops::Softmax::DefaultConfig(runtime.device().type())) {
+    const size_t total_num_heads = cfg.num_attention_heads;
+    const size_t total_num_kv_heads = cfg.layer_num_kv_heads(layer_idx);
+    if (rank_info.tp_size <= 0 || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
+        || (rank_info.tp_size > 1 && !rank_info.comm)
+        || total_num_heads % static_cast<size_t>(rank_info.tp_size) != 0) {
+        throw std::invalid_argument("Gemma4Attention invalid tensor parallel configuration");
     }
+    const size_t tp_size = static_cast<size_t>(rank_info.tp_size);
+    num_heads_ = total_num_heads / tp_size;
+    if (total_num_kv_heads >= tp_size) {
+        if (total_num_kv_heads % tp_size != 0) {
+            throw std::invalid_argument("Gemma4Attention total_num_kv_heads must be divisible by tp_size");
+        }
+        num_kv_heads_ = total_num_kv_heads / tp_size;
+    } else {
+        if (use_k_eq_v_ && total_num_kv_heads != 1) {
+            throw std::invalid_argument(
+                "Gemma4Attention k_eq_v with total_num_kv_heads < tp_size only supports total_num_kv_heads == 1");
+        }
+        if (tp_size % total_num_kv_heads != 0) {
+            throw std::invalid_argument("Gemma4Attention tp_size must be divisible by total_num_kv_heads");
+        }
+        num_kv_heads_ = 1;
+    }
+
+    const auto selected_gemm = infini::ops::Gemm::DefaultConfig(runtime.device().type());
+    gemm_config_.set_implementation_index(selected_gemm.implementation_index());
+
     const auto dtype = cfg.dtype;
-    q_proj_ = this->bind_child(
-        "q_proj",
-        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, hidden_size_, num_heads_ * head_dim_, cfg.attention_bias, dtype));
+    if (!is_kv_shared_ && !use_k_eq_v_) {
+        auto register_fn = [this](const std::string &name, infinilm::weights::Weight param) {
+            this->bind_weight(name, std::move(param));
+        };
+        qkv_proj_ = std::make_shared<infinilm::layers::linear::QKVParallelLinear>(
+            runtime, hidden_size_, head_dim_, total_num_heads, total_num_kv_heads,
+            "q_proj", "k_proj", "v_proj", register_fn, nullptr, cfg.attention_bias, dtype, rank_info);
+    } else {
+        q_proj_ = this->bind_child(
+            "q_proj",
+            std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
+                runtime, hidden_size_, total_num_heads * head_dim_, cfg.attention_bias, dtype,
+                rank_info.tp_rank, rank_info.tp_size, static_cast<int>(total_num_heads)));
+    }
     q_norm_ = this->bind_child(
         "q_norm",
         std::make_shared<infinilm::layers::RMSNorm>(runtime, head_dim_, rms_norm_eps_, dtype));
 
     if (!is_kv_shared_) {
-        k_proj_ = this->bind_child(
-            "k_proj",
-            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-                runtime, hidden_size_, num_kv_heads_ * head_dim_, cfg.attention_bias, dtype));
+        if (use_k_eq_v_) {
+            if (total_num_kv_heads >= tp_size) {
+                k_proj_ = this->bind_child(
+                    "k_proj",
+                    std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
+                        runtime, hidden_size_, total_num_kv_heads * head_dim_, cfg.attention_bias, dtype,
+                        rank_info.tp_rank, rank_info.tp_size, static_cast<int>(total_num_kv_heads)));
+            } else {
+                k_proj_ = this->bind_child(
+                    "k_proj",
+                    std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                        runtime, hidden_size_, total_num_kv_heads * head_dim_, cfg.attention_bias, dtype));
+            }
+        }
         k_norm_ = this->bind_child(
             "k_norm",
             std::make_shared<infinilm::layers::RMSNorm>(runtime, head_dim_, rms_norm_eps_, dtype));
-        if (!use_k_eq_v_) {
-            v_proj_ = this->bind_child(
-                "v_proj",
-                std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-                    runtime, hidden_size_, num_kv_heads_ * head_dim_, cfg.attention_bias, dtype));
-        }
         v_norm_ones_ = make_ones_tensor(runtime, head_dim_, dtype);
     }
 
     o_proj_ = this->bind_child(
         "o_proj",
-        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, num_heads_ * head_dim_, hidden_size_, cfg.attention_bias, dtype));
+        std::make_shared<infinilm::layers::linear::RowParallelLinear>(
+            runtime, total_num_heads * head_dim_, hidden_size_, cfg.attention_bias, dtype,
+            rank_info.tp_rank, rank_info.tp_size, rank_info.comm));
 }
 
 infinilm::runtime::Tensor Gemma4Attention::forward(
@@ -228,18 +276,43 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     if (pos_shape.size() == 2) {
         ASSERT_EQ(pos_shape[0], batch_size);
         ASSERT_EQ(pos_shape[1], seq_len);
-        pos_2d = position_ids->contiguous(runtime);
+        if (!position_ids->is_contiguous()) {
+            pos_2d = position_ids->contiguous(runtime);
+        }
     } else if (pos_shape.size() == 1) {
         ASSERT_EQ(batch_size, 1);
         ASSERT_EQ(pos_shape[0], seq_len);
-        pos_2d = position_ids->contiguous(runtime)->view({1, seq_len});
+        auto pos_contig = position_ids->is_contiguous() ? position_ids : position_ids->contiguous(runtime);
+        pos_2d = pos_contig->view({1, seq_len});
     } else {
         throw std::runtime_error("Gemma4Attention: Unexpected position_ids shape");
     }
 
-    // 1. Q projection + q_norm + RoPE
-    auto q = q_proj_->forward(runtime, hidden_mut);
-    q = q_norm_->forward(runtime, q->view({batch_size * seq_len, num_heads_, head_dim_}));
+    // 1. Project Q / K / V (fused QKV when non-shared and !use_k_eq_v_)
+    infinilm::runtime::Tensor q_raw;
+    infinilm::runtime::Tensor k_raw;
+    infinilm::runtime::Tensor v_raw;
+    if (qkv_proj_) {
+        if (batch_size == 1 && seq_len == 1) {
+            auto qkv = qkv_proj_->forward(runtime, hidden_mut);
+            auto flat = qkv->view({qkv->size(2)});
+            const size_t q_out = num_heads_ * head_dim_;
+            const size_t kv_out = num_kv_heads_ * head_dim_;
+            q_raw = flat->narrow({{0, 0, q_out}})->view({1, 1, q_out});
+            k_raw = flat->narrow({{0, q_out, kv_out}})->view({1, 1, kv_out});
+            v_raw = flat->narrow({{0, q_out + kv_out, kv_out}})->view({1, 1, kv_out});
+        } else {
+            std::tie(q_raw, k_raw, v_raw) = qkv_proj_->forward_split(runtime, hidden_mut);
+        }
+    } else {
+        q_raw = q_proj_->forward(runtime, hidden_mut);
+        if (!is_kv_shared_) {
+            k_raw = k_proj_->forward(runtime, hidden_mut);
+            v_raw = k_raw;
+        }
+    }
+
+    auto q = q_norm_->forward(runtime, q_raw->view({batch_size * seq_len, num_heads_, head_dim_}));
     auto q_reshaped = q->view({batch_size, seq_len, num_heads_, head_dim_});
     rope_cache.apply_inplace(runtime, q_reshaped, pos_2d);
 
@@ -260,9 +333,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     // 3. For non-shared layers: compute K, V, norms, RoPE on K, and write to KV cache
     if (!is_kv_shared_) {
-        auto k_raw = k_proj_->forward(runtime, hidden_mut);
-        auto v_raw = use_k_eq_v_ ? k_raw : v_proj_->forward(runtime, hidden_mut);
-
         auto k_normed = k_norm_->forward(
             runtime, k_raw->view({batch_size * seq_len, num_kv_heads_, head_dim_}));
         auto k_reshaped = k_normed->view({batch_size, seq_len, num_kv_heads_, head_dim_});
@@ -272,7 +342,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         auto v_normed_flat = infinilm::runtime::Tensor::empty(runtime, v_flat->shape(), v_flat->dtype());
         infinilm::execution::submit<infini::ops::RmsNorm>(
             runtime,
-            infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
+            rmsnorm_config_,
             v_flat, v_norm_ones_, static_cast<float>(rms_norm_eps_), v_normed_flat);
         INFINILM_TRACE_OP(RMSNorm, v_normed_flat);
         auto v_reshaped = v_normed_flat->view({batch_size, seq_len, num_kv_heads_, head_dim_});
@@ -284,10 +354,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         auto v_dst = v_cache_layer->narrow({{2, cache_pos, seq_len}});
 
         infinilm::execution::submit<infini::ops::Copy>(
-            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+            runtime, copy_config_,
             k_to_cache, false, k_dst);
         infinilm::execution::submit<infini::ops::Copy>(
-            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+            runtime, copy_config_,
             v_to_cache, false, v_dst);
     }
 
@@ -304,7 +374,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     // 5. QK^T with Gemma 4 scaling = 1.0f
     const size_t ngroup = num_heads_ / num_kv_heads_;
-    auto Q = q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
+    // Zero-copy view for single-token decode (seq_len == 1): [B, 1, H, D] has identical layout to [B, H, 1, D]
+    auto Q = (seq_len == 1)
+               ? q_reshaped->view({batch_size * num_kv_heads_, ngroup, head_dim_})
+               : q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
     auto K_3d = (batch_size == 1)
                   ? k_active->squeeze(0)
                   : k_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
@@ -317,15 +390,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     attn_shape.back() = kv_len;
     auto attn_weight = infinilm::runtime::Tensor::empty(runtime, attn_shape, Q->dtype());
 
-    const auto gemm_device = runtime.device().type();
-    const auto selected = infini::ops::Gemm::DefaultConfig(gemm_device);
-    infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
-    gemm_config.set_implementation_index(selected.implementation_index());
-
     // CRITICAL: Gemma4TextAttention uses self.scaling = 1.0 (because Q and K are RMSNorm'd).
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        gemm_config, Q, K_T,
+        gemm_config_, Q, K_T,
         std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0F},
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
     INFINILM_TRACE_OP(Gemm, attn_weight);
@@ -406,7 +474,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         }
     }
     infinilm::execution::submit<infini::ops::Softmax>(
-        runtime, dev_policy, infini::ops::Softmax::DefaultConfig(dev_type),
+        runtime, dev_policy, softmax_config_,
         attn_softmax, int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_softmax);
     INFINILM_TRACE_OP(CausalSoftmax, attn_softmax);
 
@@ -416,15 +484,17 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto attn_out = infinilm::runtime::Tensor::empty(runtime, out_shape, attn_weight->dtype());
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        gemm_config, attn_weight, V,
+        gemm_config_, attn_weight, V,
         std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0F},
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_out);
     INFINILM_TRACE_OP(Gemm, attn_out);
 
-    auto out_reshaped = attn_out->view({batch_size, num_heads_, seq_len, head_dim_})
-                            ->permute({0, 2, 1, 3})
-                            ->contiguous(runtime)
-                            ->view({batch_size, seq_len, num_heads_ * head_dim_});
+    auto out_reshaped = (seq_len == 1)
+                          ? attn_out->view({batch_size, 1, num_heads_ * head_dim_})
+                          : attn_out->view({batch_size, num_heads_, seq_len, head_dim_})
+                                ->permute({0, 2, 1, 3})
+                                ->contiguous(runtime)
+                                ->view({batch_size, seq_len, num_heads_ * head_dim_});
     return o_proj_->forward(runtime, out_reshaped);
 }
 

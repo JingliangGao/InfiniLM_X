@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../backends/attention_backends.hpp"
+#include "../../engine/distributed/communication_group.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../infinilm_model.hpp"
@@ -57,6 +58,9 @@ private:
     Gemma4TextConfigData cfg_;
     Gemma4VisionConfigData vcfg_;
     Gemma4AudioConfigData acfg_;
+    int tp_rank_{0};
+    int tp_size_{1};
+    infinicclComm_t tp_comm_{nullptr};
     std::shared_ptr<Gemma4Model> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
     infinilm::runtime::Tensor neg_softcap_;

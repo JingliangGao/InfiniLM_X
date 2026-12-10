@@ -25,27 +25,6 @@ infinilm::runtime::Tensor gpu_fill_shape(infinilm::runtime::Runtime &runtime,
     return t;
 }
 
-infinilm::runtime::Tensor gpu_add(infinilm::runtime::Runtime &runtime,
-                                  const infinilm::runtime::Tensor &a,
-                                  const infinilm::runtime::Tensor &b) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, a->shape(), a->dtype());
-    infinilm::execution::submit<infini::ops::Add>(
-        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-        a, b, out);
-    INFINILM_TRACE_OP(Add, out);
-    return out;
-}
-
-infinilm::runtime::Tensor gpu_mul(infinilm::runtime::Runtime &runtime,
-                                  const infinilm::runtime::Tensor &a,
-                                  const infinilm::runtime::Tensor &b) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, a->shape(), a->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        a, b, out);
-    return out;
-}
-
 infinilm::runtime::Tensor gpu_mul_scalar(infinilm::runtime::Runtime &runtime,
                                          const infinilm::runtime::Tensor &a,
                                          double alpha) {
@@ -56,13 +35,28 @@ infinilm::runtime::Tensor gpu_mul_scalar(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
-infinilm::runtime::Tensor gpu_gelu_tanh(infinilm::runtime::Runtime &runtime,
-                                        const infinilm::runtime::Tensor &a) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, a->shape(), a->dtype());
+void gpu_add_inplace(infinilm::runtime::Runtime &runtime,
+                     infinilm::runtime::Tensor &a,
+                     const infinilm::runtime::Tensor &b) {
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+        a, b, a);
+    INFINILM_TRACE_OP(Add, a);
+}
+
+void gpu_mul_inplace(infinilm::runtime::Runtime &runtime,
+                     infinilm::runtime::Tensor &a,
+                     const infinilm::runtime::Tensor &b) {
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        a, b, a);
+}
+
+void gpu_gelu_tanh_inplace(infinilm::runtime::Runtime &runtime,
+                           infinilm::runtime::Tensor &a) {
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
-        a, std::string("tanh"), out);
-    return out;
+        a, std::string("tanh"), a);
 }
 
 infinilm::runtime::Tensor gpu_rmsnorm_unscaled(infinilm::runtime::Runtime &runtime,
@@ -78,28 +72,29 @@ infinilm::runtime::Tensor gpu_rmsnorm_unscaled(infinilm::runtime::Runtime &runti
 }
 
 void gpu_gemm_into(infinilm::runtime::Runtime &runtime,
+                   const infini::ops::GemmConfig &gemm_config,
                    const infinilm::runtime::Tensor &a,
                    const infinilm::runtime::Tensor &b,
                    float alpha,
-                   infinilm::runtime::Tensor &out) {
-    const auto selected = infini::ops::Gemm::DefaultConfig(runtime.device().type());
-    infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
-    gemm_config.set_implementation_index(selected.implementation_index());
+                   infinilm::runtime::Tensor &out,
+                   float beta = 0.0F) {
+    const std::optional<infinilm::runtime::Tensor> c_opt = (beta != 0.0F) ? std::optional<infinilm::runtime::Tensor>{out} : std::nullopt;
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         gemm_config, a, b,
-        std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{alpha},
-        std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
+        c_opt, std::optional<float>{alpha},
+        std::optional<float>{beta}, std::optional<int>{}, std::optional<int>{}, out);
     INFINILM_TRACE_OP(Gemm, out);
 }
 
 infinilm::runtime::Tensor gpu_gemm(infinilm::runtime::Runtime &runtime,
+                                   const infini::ops::GemmConfig &gemm_config,
                                    const infinilm::runtime::Tensor &a,
                                    const infinilm::runtime::Tensor &b,
                                    const std::vector<size_t> &out_shape,
                                    float alpha = 1.0F) {
     auto out = infinilm::runtime::Tensor::empty(runtime, out_shape, a->dtype());
-    gpu_gemm_into(runtime, a, b, alpha, out);
+    gpu_gemm_into(runtime, gemm_config, a, b, alpha, out);
     return out;
 }
 
@@ -228,7 +223,7 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
 
     auto h = gpu_rmsnorm_unscaled(runtime, hidden_states_2d, norm_ones_, rms_norm_eps_);
     if (scaled_scale_) {
-        h = gpu_mul(runtime, h, scaled_scale_->view({1, hidden_size_}));
+        gpu_mul_inplace(runtime, h, scaled_scale_->view({1, hidden_size_}));
     } else {
         h = gpu_mul_scalar(runtime, h, scalar_root_size_);
     }
@@ -286,6 +281,8 @@ Gemma4TextExperts::Gemma4TextExperts(infinilm::runtime::Runtime &runtime,
     this->bind_weight("down_proj", down_proj_);
 
     ones_k_ = gpu_fill_shape(runtime, {1, top_k_experts_}, 1.0, dtype_);
+    const auto selected_gemm = infini::ops::Gemm::DefaultConfig(runtime.device().type());
+    gemm_config_.set_implementation_index(selected_gemm.implementation_index());
 }
 
 infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime &runtime,
@@ -300,20 +297,27 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
     auto gu_bank = gate_up_proj_.tensor();
     auto dn_bank = down_proj_.tensor();
 
-    // Decode fast path (N == 1): no gather/unpermute overhead, weighted GEMM accumulation.
+    // Decode fast path (N == 1): no gather/unpermute overhead, single reusable buffer y_e + in-place add.
     if (n == 1) {
-        infinilm::runtime::Tensor acc;
+        auto acc = infinilm::runtime::Tensor::empty(runtime, {1, hidden_size_}, dtype_);
+        auto y_e = infinilm::runtime::Tensor::empty(runtime, {1, hidden_size_}, dtype_);
         for (size_t slot = 0; slot < k; ++slot) {
             const size_t e = static_cast<size_t>(routing.topk_indices[slot]);
             const float w = routing.topk_weights[slot];
             auto w_gu_t = gu_bank->narrow({{0, e, 1}})->squeeze(0)->permute({1, 0});
-            auto gu = gpu_gemm(runtime, hidden_states_2d, w_gu_t, {1, 2 * moe_intermediate_size_});
-            auto gate = gu->narrow({{1, 0, moe_intermediate_size_}});
-            auto up = gu->narrow({{1, moe_intermediate_size_, moe_intermediate_size_}});
-            auto act = gpu_mul(runtime, gpu_gelu_tanh(runtime, gate), up);
+            auto gu = gpu_gemm(runtime, gemm_config_, hidden_states_2d, w_gu_t, {1, 2 * moe_intermediate_size_});
+            auto gu2 = gu->view({2, moe_intermediate_size_});
+            auto gate = gu2->narrow({{0, 0, 1}});
+            auto up = gu2->narrow({{0, 1, 1}});
+            gpu_gelu_tanh_inplace(runtime, gate);
+            gpu_mul_inplace(runtime, gate, up);
             auto w_dn_t = dn_bank->narrow({{0, e, 1}})->squeeze(0)->permute({1, 0});
-            auto y_e = gpu_gemm(runtime, act, w_dn_t, {1, hidden_size_}, w);
-            acc = acc ? gpu_add(runtime, acc, y_e) : y_e;
+            if (slot == 0) {
+                gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, w, acc, 0.0F);
+            } else {
+                gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, w, y_e, 0.0F);
+                gpu_add_inplace(runtime, acc, y_e);
+            }
         }
         return acc;
     }
@@ -377,23 +381,32 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
         auto x_e = all_x->narrow({{0, slice.offset, slice.count}});
         auto y_e = all_y->narrow({{0, slice.offset, slice.count}});
         auto w_gu_t = gu_bank->narrow({{0, slice.expert_id, 1}})->squeeze(0)->permute({1, 0});
-        auto gu = gpu_gemm(runtime, x_e, w_gu_t, {slice.count, 2 * moe_intermediate_size_});
-        auto gate = gu->narrow({{1, 0, moe_intermediate_size_}})->contiguous(runtime);
-        auto up = gu->narrow({{1, moe_intermediate_size_, moe_intermediate_size_}})->contiguous(runtime);
-        auto act = gpu_mul(runtime, gpu_gelu_tanh(runtime, gate), up);
+        auto gu = gpu_gemm(runtime, gemm_config_, x_e, w_gu_t, {slice.count, 2 * moe_intermediate_size_});
+        infinilm::runtime::Tensor gate;
+        infinilm::runtime::Tensor up;
+        if (slice.count == 1) {
+            auto gu2 = gu->view({2, moe_intermediate_size_});
+            gate = gu2->narrow({{0, 0, 1}});
+            up = gu2->narrow({{0, 1, 1}});
+        } else {
+            gate = gu->narrow({{1, 0, moe_intermediate_size_}})->contiguous(runtime);
+            up = gu->narrow({{1, moe_intermediate_size_, moe_intermediate_size_}})->contiguous(runtime);
+        }
+        gpu_gelu_tanh_inplace(runtime, gate);
+        gpu_mul_inplace(runtime, gate, up);
         auto w_dn_t = dn_bank->narrow({{0, slice.expert_id, 1}})->squeeze(0)->permute({1, 0});
-        gpu_gemm_into(runtime, act, w_dn_t, 1.0F, y_e);
+        gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, 1.0F, y_e);
     }
 
-    auto all_y_weighted = gpu_mul(runtime, all_y, sorted_weights_gpu);
+    gpu_mul_inplace(runtime, all_y, sorted_weights_gpu);
     auto unperm = infinilm::runtime::Tensor::empty(runtime, {nk, hidden_size_}, dtype_);
     infinilm::execution::submit<infini::ops::Embedding>(
         runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
-        inv_perm_gpu, all_y_weighted,
+        inv_perm_gpu, all_y,
         std::optional<int64_t>{}, std::optional<double>{}, 2.0, false, false, unperm);
     INFINILM_TRACE_OP(Embedding, unperm);
 
-    return gpu_gemm(runtime, ones_k_, unperm->view({k, n * hidden_size_}), {1, n * hidden_size_})
+    return gpu_gemm(runtime, gemm_config_, ones_k_, unperm->view({k, n * hidden_size_}), {1, n * hidden_size_})
         ->view({n, hidden_size_});
 }
 

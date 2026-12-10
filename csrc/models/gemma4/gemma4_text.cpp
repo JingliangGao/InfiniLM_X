@@ -22,6 +22,15 @@ infinilm::runtime::Tensor gpu_add(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
+void gpu_add_inplace(infinilm::runtime::Runtime &runtime,
+                     infinilm::runtime::Tensor &a,
+                     const infinilm::runtime::Tensor &b) {
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+        a, b, a);
+    INFINILM_TRACE_OP(Add, a);
+}
+
 infinilm::runtime::Tensor gpu_mul_scalar(infinilm::runtime::Runtime &runtime,
                                          const infinilm::runtime::Tensor &a,
                                          double alpha) {
@@ -32,23 +41,27 @@ infinilm::runtime::Tensor gpu_mul_scalar(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
-infinilm::runtime::Tensor gpu_mul(infinilm::runtime::Runtime &runtime,
-                                  const infinilm::runtime::Tensor &a,
-                                  const infinilm::runtime::Tensor &b) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, a->shape(), a->dtype());
+void gpu_mul_scalar_inplace(infinilm::runtime::Runtime &runtime,
+                            infinilm::runtime::Tensor &a,
+                            double alpha) {
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        a, b, out);
-    return out;
+        a, alpha, a);
 }
 
-infinilm::runtime::Tensor gpu_gelu_tanh(infinilm::runtime::Runtime &runtime,
-                                        const infinilm::runtime::Tensor &a) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, a->shape(), a->dtype());
+void gpu_mul_inplace(infinilm::runtime::Runtime &runtime,
+                     infinilm::runtime::Tensor &a,
+                     const infinilm::runtime::Tensor &b) {
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        a, b, a);
+}
+
+void gpu_gelu_tanh_inplace(infinilm::runtime::Runtime &runtime,
+                           infinilm::runtime::Tensor &a) {
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
-        a, std::string("tanh"), out);
-    return out;
+        a, std::string("tanh"), a);
 }
 
 double round_to_dtype(double value, infinilm::runtime::DataType dtype) {
@@ -67,32 +80,44 @@ Gemma4MLP::Gemma4MLP(infinilm::runtime::Runtime &runtime,
                      const Gemma4TextConfigData &cfg,
                      size_t layer_idx,
                      const infinilm::engine::distributed::RankInfo &rank_info) {
-    if (rank_info.tp_size != 1) {
-        throw std::invalid_argument("Gemma4MLP currently requires tp_size == 1");
-    }
     const size_t intermediate = cfg.layer_intermediate_size(layer_idx);
-    gate_proj_ = this->bind_child(
-        "gate_proj",
-        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, cfg.hidden_size, intermediate, false, cfg.dtype));
-    up_proj_ = this->bind_child(
-        "up_proj",
-        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, cfg.hidden_size, intermediate, false, cfg.dtype));
+    if (rank_info.tp_size <= 0 || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
+        || (rank_info.tp_size > 1 && !rank_info.comm)
+        || intermediate % static_cast<size_t>(rank_info.tp_size) != 0) {
+        throw std::invalid_argument("Gemma4MLP invalid tensor parallel configuration");
+    }
+    auto register_fn = [this](const std::string &name, infinilm::weights::Weight param) {
+        this->bind_weight(name, std::move(param));
+    };
+    gate_up_proj_ = std::make_shared<infinilm::layers::linear::GateUpParallelLinear>(
+        runtime, cfg.hidden_size, intermediate, "gate_proj", "up_proj",
+        register_fn, nullptr, false, cfg.dtype, rank_info);
     down_proj_ = this->bind_child(
         "down_proj",
-        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, intermediate, cfg.hidden_size, false, cfg.dtype));
+        std::make_shared<infinilm::layers::linear::RowParallelLinear>(
+            runtime, intermediate, cfg.hidden_size, false, cfg.dtype,
+            rank_info.tp_rank, rank_info.tp_size, rank_info.comm));
 }
 
 infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime,
                                              const infinilm::runtime::Tensor &hidden_states) const {
     auto x = hidden_states;
-    auto gate = gate_proj_->forward(runtime, x);
-    auto up = up_proj_->forward(runtime, x);
-    auto gate_act = gpu_gelu_tanh(runtime, gate);
-    auto gated = gpu_mul(runtime, gate_act, up);
-    return down_proj_->forward(runtime, gated);
+    infinilm::runtime::Tensor gate;
+    infinilm::runtime::Tensor up;
+    if (x->ndim() == 3 && x->size(0) == 1 && x->size(1) == 1) {
+        auto gate_up = gate_up_proj_->forward(runtime, x);
+        const size_t half = gate_up->size(2) / 2;
+        auto gu2 = gate_up->view({2, half});
+        gate = gu2->narrow({{0, 0, 1}})->view({1, 1, half});
+        up = gu2->narrow({{0, 1, 1}})->view({1, 1, half});
+    } else {
+        auto [gate_raw, up_raw] = gate_up_proj_->forward_split(runtime, x);
+        gate = gate_raw->is_contiguous() ? gate_raw : gate_raw->contiguous(runtime);
+        up = up_raw->is_contiguous() ? up_raw : up_raw->contiguous(runtime);
+    }
+    gpu_gelu_tanh_inplace(runtime, gate);
+    gpu_mul_inplace(runtime, gate, up);
+    return down_proj_->forward(runtime, gate);
 }
 
 Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
@@ -197,18 +222,34 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     const Gemma4RotaryCache &rope_cache,
     infinilm::global_state::ForwardContext &forward_context,
     const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
+    auto h = hidden_states;
+    infinilm::runtime::Tensor residual;
+    forward_with_residual(position_ids, h, residual, per_layer_input, rope_cache, forward_context, vision_spans);
+    if (residual) {
+        auto &runtime = forward_context.require_runtime();
+        gpu_add_inplace(runtime, residual, h);
+        return residual;
+    }
+    return h;
+}
+
+void Gemma4DecoderLayer::forward_with_residual(
+    const infinilm::runtime::Tensor &position_ids,
+    infinilm::runtime::Tensor &hidden_states,
+    infinilm::runtime::Tensor &residual,
+    const infinilm::runtime::Tensor &per_layer_input,
+    const Gemma4RotaryCache &rope_cache,
+    infinilm::global_state::ForwardContext &forward_context,
+    const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
     auto &runtime = forward_context.require_runtime();
 
-    // 1. Attention block
-    auto residual = hidden_states;
-    auto h = input_layernorm_->forward(runtime, hidden_states);
-    h = self_attn_->forward(position_ids, h, rope_cache, forward_context, vision_spans);
+    // 1. Attention block (fuses previous layer's residual add + input_layernorm when residual is live)
+    input_layernorm_->forward_inplace(runtime, hidden_states, residual);
+    auto h = self_attn_->forward(position_ids, hidden_states, rope_cache, forward_context, vision_spans);
     h = post_attention_layernorm_->forward(runtime, h);
-    auto hidden = gpu_add(runtime, residual, h);
 
-    // 2. Feed-forward block (optionally combined with sparse MoE branch)
-    residual = hidden;
-    h = pre_feedforward_layernorm_->forward(runtime, hidden);
+    // 2. Feed-forward block (fuse residual + h into residual, and pre_feedforward_layernorm into h)
+    pre_feedforward_layernorm_->forward_inplace(runtime, h, residual);
     h = mlp_->forward(runtime, h);
     if (enable_moe_block_) {
         auto h1 = post_feedforward_layernorm_1_->forward(runtime, h);
@@ -218,27 +259,36 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
         auto h2_in = pre_feedforward_layernorm_2_->forward(runtime, flat_residual);
         auto h2 = experts_->forward(runtime, h2_in, routing)->view(residual->shape());
         h2 = post_feedforward_layernorm_2_->forward(runtime, h2);
-        h = gpu_add(runtime, h1, h2);
+        gpu_add_inplace(runtime, h1, h2);
+        h = h1;
     }
     h = post_feedforward_layernorm_->forward(runtime, h);
-    hidden = gpu_add(runtime, residual, h);
+
+    // If neither PLE nor non-unit layer_scalar applies, defer residual+h to the next layer's input_layernorm (FusedAddRmsNorm).
+    const bool has_unit_scalar = std::abs(layer_scalar_val_ - 1.0) <= 1e-7;
+    if (ple_dim_ == 0 && has_unit_scalar) {
+        hidden_states = h;
+        return;
+    }
+
+    gpu_add_inplace(runtime, residual, h);
 
     // 3. Per-layer embedding (PLE) residual gating
     if (ple_dim_ > 0) {
-        residual = hidden;
-        auto gate = per_layer_input_gate_->forward(runtime, hidden);
-        auto gate_act = gpu_gelu_tanh(runtime, gate);
-        auto gated = gpu_mul(runtime, gate_act, per_layer_input);
-        auto proj = per_layer_projection_->forward(runtime, gated);
+        auto gate = per_layer_input_gate_->forward(runtime, residual);
+        gpu_gelu_tanh_inplace(runtime, gate);
+        gpu_mul_inplace(runtime, gate, per_layer_input);
+        auto proj = per_layer_projection_->forward(runtime, gate);
         proj = post_per_layer_input_norm_->forward(runtime, proj);
-        hidden = gpu_add(runtime, residual, proj);
+        gpu_add_inplace(runtime, residual, proj);
     }
 
     // 4. Layer scalar
-    if (std::abs(layer_scalar_val_ - 1.0) > 1e-7) {
-        hidden = gpu_mul_scalar(runtime, hidden, layer_scalar_val_);
+    if (!has_unit_scalar) {
+        gpu_mul_scalar_inplace(runtime, residual, layer_scalar_val_);
     }
-    return hidden;
+    hidden_states = residual;
+    residual.reset();
 }
 
 Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
@@ -246,8 +296,13 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
                                  const infinilm::engine::distributed::RankInfo &rank_info,
                                  infinilm::backends::AttentionBackend attention_backend)
     : cfg_(cfg) {
-    if (rank_info.tp_size != 1 || rank_info.pp_size != 1) {
-        throw std::invalid_argument("Gemma4TextModel currently requires tp_size == 1 and pp_size == 1");
+    if (rank_info.pp_size != 1 || rank_info.tp_size <= 0
+        || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
+        || (rank_info.tp_size > 1 && !rank_info.comm)) {
+        throw std::invalid_argument("Gemma4TextModel invalid distributed rank configuration");
+    }
+    if (cfg_.enable_moe_block && rank_info.tp_size != 1) {
+        throw std::invalid_argument("Gemma4 MoE currently requires tp_size == 1");
     }
     embed_scale_ = round_to_dtype(std::sqrt(static_cast<double>(cfg_.hidden_size)), cfg_.dtype);
     if (cfg_.hidden_size_per_layer_input > 0) {
@@ -324,18 +379,19 @@ infinilm::runtime::Tensor Gemma4TextModel::compute_per_layer_inputs(
     const size_t seq_len = id_shape[1];
 
     auto ple_tok = embed_tokens_per_layer_->forward(runtime, input_ids);
-    ple_tok = gpu_mul_scalar(runtime, ple_tok, ple_embed_scale_);
+    gpu_mul_scalar_inplace(runtime, ple_tok, ple_embed_scale_);
     ple_tok = ple_tok->view({batch_size, seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
 
     auto ple_src = ple_proj_source;
     auto ple_proj = per_layer_model_projection_->forward(runtime, ple_src);
-    ple_proj = gpu_mul_scalar(runtime, ple_proj, ple_model_proj_scale_);
+    gpu_mul_scalar_inplace(runtime, ple_proj, ple_model_proj_scale_);
     ple_proj = ple_proj->view({batch_size * seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
     ple_proj = per_layer_projection_norm_->forward(runtime, ple_proj);
     ple_proj = ple_proj->view({batch_size, seq_len, cfg_.num_hidden_layers, cfg_.hidden_size_per_layer_input});
 
-    auto ple_sum = gpu_add(runtime, ple_proj, ple_tok);
-    return gpu_mul_scalar(runtime, ple_sum, ple_input_scale_);
+    gpu_add_inplace(runtime, ple_proj, ple_tok);
+    gpu_mul_scalar_inplace(runtime, ple_proj, ple_input_scale_);
+    return ple_proj;
 }
 
 infinilm::runtime::Tensor Gemma4TextModel::forward_from_embeds(
@@ -345,16 +401,42 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_from_embeds(
     infinilm::global_state::ForwardContext &forward_context,
     const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
     auto &runtime = forward_context.require_runtime();
+    const auto emb_shape = inputs_embeds->shape();
+    const size_t batch_size = emb_shape[0];
+    const size_t seq_len = emb_shape[1];
+
+    infinilm::runtime::Tensor pos_2d = position_ids;
+    const auto pos_shape = position_ids->shape();
+    if (pos_shape.size() == 2) {
+        pos_2d = position_ids->is_contiguous() ? position_ids : position_ids->contiguous(runtime);
+    } else if (pos_shape.size() == 1) {
+        auto pos_contig = position_ids->is_contiguous() ? position_ids : position_ids->contiguous(runtime);
+        pos_2d = pos_contig->view({1, pos_shape[0]});
+    } else {
+        throw std::runtime_error("Gemma4TextModel: Unexpected position_ids shape");
+    }
+
     auto hidden_states = inputs_embeds;
+    infinilm::runtime::Tensor residual;
+    const bool single_token_ple = cfg_.hidden_size_per_layer_input > 0
+                               && batch_size == 1
+                               && seq_len == 1;
+    infinilm::runtime::Tensor ple_layers;
+    if (single_token_ple) {
+        ple_layers = per_layer_inputs->view({cfg_.num_hidden_layers, 1, cfg_.hidden_size_per_layer_input});
+    }
     for (size_t i = 0; i < cfg_.num_hidden_layers; ++i) {
         infinilm::runtime::Tensor ple_i;
         if (cfg_.hidden_size_per_layer_input > 0) {
-            ple_i = per_layer_inputs->narrow({{2, i, 1}})->squeeze(2)->contiguous(runtime);
+            ple_i = single_token_ple
+                      ? ple_layers->narrow({{0, i, 1}})
+                      : per_layer_inputs->narrow({{2, i, 1}})->squeeze(2)->contiguous(runtime);
         }
         const auto &rope = cfg_.is_sliding(i) ? *rope_sliding_ : *rope_full_;
-        hidden_states = layers_[i]->forward(position_ids, hidden_states, ple_i, rope, forward_context, vision_spans);
+        layers_[i]->forward_with_residual(pos_2d, hidden_states, residual, ple_i, rope, forward_context, vision_spans);
     }
-    return norm_->forward(runtime, hidden_states);
+    norm_->forward_inplace(runtime, hidden_states, residual);
+    return hidden_states;
 }
 
 infinilm::runtime::Tensor Gemma4TextModel::forward(

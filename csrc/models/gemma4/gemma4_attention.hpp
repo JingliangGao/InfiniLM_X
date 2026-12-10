@@ -1,13 +1,16 @@
 #pragma once
 
 #include "../../backends/attention_backends.hpp"
+#include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "gemma4_config.hpp"
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -35,6 +38,7 @@ private:
     size_t max_seq_len_{0};
     infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
     infinilm::runtime::Tensor cos_sin_cache_;
+    std::decay_t<decltype(infini::ops::RotaryEmbedding::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rope_config_;
 };
 
 class Gemma4Attention : public infinilm::weights::ModelWeights {
@@ -44,6 +48,14 @@ public:
                     size_t layer_idx,
                     const infinilm::engine::distributed::RankInfo &rank_info,
                     infinilm::backends::AttentionBackend attention_backend);
+
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (qkv_proj_) {
+            result.push_back(qkv_proj_);
+        }
+        return result;
+    }
 
     infinilm::runtime::Tensor forward(
         const infinilm::runtime::Tensor &position_ids,
@@ -71,13 +83,17 @@ private:
     bool use_k_eq_v_{false};
     infinilm::backends::AttentionBackend attention_backend_;
 
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> q_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> k_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> v_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> o_proj_;
+    std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
+    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
+    std::shared_ptr<infinilm::nn::BaseLinear> k_proj_;
+    std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> k_norm_;
     infinilm::runtime::Tensor v_norm_ones_;
+    infini::ops::GemmConfig gemm_config_{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
+    std::decay_t<decltype(infini::ops::RmsNorm::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rmsnorm_config_;
+    std::decay_t<decltype(infini::ops::Copy::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> copy_config_;
+    std::decay_t<decltype(infini::ops::Softmax::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> softmax_config_;
 };
 
 } // namespace infinilm::models::gemma4

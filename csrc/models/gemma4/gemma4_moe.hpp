@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../execution/submit.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../weights/weights.hpp"
 #include "gemma4_config.hpp"
@@ -67,6 +68,7 @@ private:
     infinilm::weights::Weight gate_up_proj_;
     infinilm::weights::Weight down_proj_;
     infinilm::runtime::Tensor ones_k_;
+    infini::ops::GemmConfig gemm_config_{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
 };
 
 } // namespace infinilm::models::gemma4

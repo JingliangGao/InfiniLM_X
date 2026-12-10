@@ -3,6 +3,7 @@
 #include "../../backends/attention_backends.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../layers/embedding/embedding.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
@@ -22,13 +23,20 @@ public:
               size_t layer_idx,
               const infinilm::engine::distributed::RankInfo &rank_info);
 
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (gate_up_proj_) {
+            result.push_back(gate_up_proj_);
+        }
+        return result;
+    }
+
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
 private:
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> gate_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> up_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> down_proj_;
+    std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
+    std::shared_ptr<infinilm::layers::linear::RowParallelLinear> down_proj_;
 };
 
 class Gemma4DecoderLayer : public infinilm::weights::ModelWeights {
@@ -44,6 +52,15 @@ public:
     infinilm::runtime::Tensor forward(
         const infinilm::runtime::Tensor &position_ids,
         const infinilm::runtime::Tensor &hidden_states,
+        const infinilm::runtime::Tensor &per_layer_input,
+        const Gemma4RotaryCache &rope_cache,
+        infinilm::global_state::ForwardContext &forward_context,
+        const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
+
+    void forward_with_residual(
+        const infinilm::runtime::Tensor &position_ids,
+        infinilm::runtime::Tensor &hidden_states,
+        infinilm::runtime::Tensor &residual,
         const infinilm::runtime::Tensor &per_layer_input,
         const Gemma4RotaryCache &rope_cache,
         infinilm::global_state::ForwardContext &forward_context,
