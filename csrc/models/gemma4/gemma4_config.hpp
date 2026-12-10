@@ -99,6 +99,7 @@ struct Gemma4AudioConfigData {
     double attention_invalid_logits_value{-1e9};
     double residual_weight{0.5};
     double rms_norm_eps{1e-6};
+    size_t input_feat_size{128};
     std::vector<size_t> subsampling_conv_channels{128, 32};
     bool use_clipped_linears{true};
     infinilm::runtime::DataType dtype{infinilm::runtime::DataType::kBFloat16};

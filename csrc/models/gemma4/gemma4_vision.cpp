@@ -575,6 +575,9 @@ infinilm::runtime::Tensor Gemma4VisionModel::forward(
     if (patch_h == 0 || patch_w == 0 || patch_h % k != 0 || patch_w % k != 0) {
         throw std::invalid_argument("Gemma4VisionModel requires patch_h and patch_w divisible by pooling_kernel_size");
     }
+    if (patch_h > 1024 || patch_w > 1024) {
+        throw std::invalid_argument("Gemma4VisionModel patch dimensions exceed max rotary cache (1024)");
+    }
     const size_t n_patches = patch_h * patch_w;
     ASSERT_EQ(pixel_values->size(0), n_patches);
     ASSERT_EQ(image_position_ids->size(0), n_patches);

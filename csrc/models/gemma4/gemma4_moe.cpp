@@ -135,8 +135,10 @@ std::vector<float> tensor_to_f32_host(infinilm::runtime::Runtime &runtime,
 infinilm::runtime::Tensor f32_host_to_tensor(infinilm::runtime::Runtime &runtime,
                                              const std::vector<float> &vals,
                                              const std::vector<size_t> &shape,
-                                             infinilm::runtime::DataType dtype) {
-    auto dst = infinilm::runtime::Tensor::empty(runtime, shape, dtype);
+                                             infinilm::runtime::DataType dtype,
+                                             bool is_parameter = false) {
+    auto dst = is_parameter ? infinilm::runtime::Tensor::empty_parameter(runtime, shape, dtype)
+                            : infinilm::runtime::Tensor::empty(runtime, shape, dtype);
     const size_t n = vals.size();
     const bool is_cpu = (dst->device().type() == infinilm::runtime::Device::Type::kCpu);
     if (dtype == infinilm::runtime::DataType::kFloat32) {
@@ -200,7 +202,9 @@ Gemma4TextRouter::Gemma4TextRouter(infinilm::runtime::Runtime &runtime,
     this->bind_weight("per_expert_scale", per_expert_scale_);
 
     norm_ones_ = gpu_fill_shape(runtime, {hidden_size_}, 1.0, dtype_);
-    per_expert_scale_host_.assign(num_experts_, 1.0f);
+    per_expert_scale_f32_ = f32_host_to_tensor(
+        runtime, std::vector<float>(num_experts_, 1.0f), {num_experts_, 1},
+        infinilm::runtime::DataType::kFloat32, /*is_parameter=*/true);
 }
 
 void Gemma4TextRouter::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool) {
@@ -209,7 +213,10 @@ void Gemma4TextRouter::process_weights_after_loading(infinilm::runtime::Runtime 
     }
     if (per_expert_scale_.tensor()) {
         runtime.syncStream();
-        per_expert_scale_host_ = tensor_to_f32_host(runtime, per_expert_scale_.tensor());
+        auto host_vals = tensor_to_f32_host(runtime, per_expert_scale_.tensor());
+        per_expert_scale_f32_ = f32_host_to_tensor(
+            runtime, host_vals, {num_experts_, 1},
+            infinilm::runtime::DataType::kFloat32, /*is_parameter=*/true);
     }
 }
 
@@ -225,6 +232,9 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
     if (scaled_scale_) {
         gpu_mul_inplace(runtime, h, scaled_scale_->view({1, hidden_size_}));
     } else {
+        if (scale_.tensor()) {
+            gpu_mul_inplace(runtime, h, scale_.tensor()->view({1, hidden_size_}));
+        }
         h = gpu_mul_scalar(runtime, h, scalar_root_size_);
     }
     auto logits = proj_->forward(runtime, h);
@@ -242,12 +252,22 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
         std::optional<infinilm::runtime::Tensor>{}, /*renormalize=*/true,
         scores, indices, scratch);
     INFINILM_TRACE_OP(MoeTopkSoftmax, scores);
+
+    const size_t nk = ntokens * top_k_experts_;
+    if (per_expert_scale_f32_) {
+        auto gathered_scale = infinilm::runtime::Tensor::empty(
+            runtime, {nk, 1}, infinilm::runtime::DataType::kFloat32);
+        infinilm::execution::submit<infini::ops::Embedding>(
+            runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
+            indices->view({nk}), per_expert_scale_f32_, gathered_scale);
+        INFINILM_TRACE_OP(Embedding, gathered_scale);
+        gpu_mul_inplace(runtime, scores, gathered_scale->view({ntokens, top_k_experts_}));
+    }
     runtime.syncStream();
 
     Gemma4RouterOutput out;
     out.num_tokens = ntokens;
     out.top_k = top_k_experts_;
-    const size_t nk = ntokens * top_k_experts_;
     out.topk_weights.resize(nk);
     out.topk_indices.resize(nk);
     if (scores->device().type() == infinilm::runtime::Device::Type::kCpu) {
@@ -256,12 +276,6 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
     } else {
         runtime.memcpyD2H(out.topk_weights.data(), scores->data(), nk * sizeof(float));
         runtime.memcpyD2H(out.topk_indices.data(), indices->data(), nk * sizeof(int32_t));
-    }
-    for (size_t i = 0; i < nk; ++i) {
-        const int32_t eid = out.topk_indices[i];
-        if (eid >= 0 && static_cast<size_t>(eid) < per_expert_scale_host_.size()) {
-            out.topk_weights[i] *= per_expert_scale_host_[static_cast<size_t>(eid)];
-        }
     }
     return out;
 }

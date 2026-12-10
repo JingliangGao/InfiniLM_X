@@ -44,7 +44,7 @@ private:
 
     infinilm::runtime::Tensor norm_ones_;
     infinilm::runtime::Tensor scaled_scale_;
-    std::vector<float> per_expert_scale_host_;
+    infinilm::runtime::Tensor per_expert_scale_f32_;
 };
 
 /// Gemma 4 routed expert bank (`Gemma4TextExperts`) backed by packed 3D weights

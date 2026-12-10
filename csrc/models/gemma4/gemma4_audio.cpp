@@ -113,9 +113,11 @@ infinilm::runtime::Tensor upload_f32_vector_as_dtype(
     infinilm::runtime::Runtime &runtime,
     const std::vector<float> &vals,
     const std::vector<size_t> &shape,
-    infinilm::runtime::DataType dtype) {
+    infinilm::runtime::DataType dtype,
+    bool is_parameter = true) {
     auto cpu_dev = infinilm::runtime::Device(infinilm::runtime::Device::Type::kCpu, 0);
-    auto out = infinilm::runtime::Tensor::empty_parameter(runtime, shape, dtype);
+    auto out = is_parameter ? infinilm::runtime::Tensor::empty_parameter(runtime, shape, dtype)
+                            : infinilm::runtime::Tensor::empty(runtime, shape, dtype);
     auto copy_cast = [&](auto dummy_tag) {
         using ElemT = decltype(dummy_tag);
         std::vector<ElemT> buf(vals.size());
@@ -241,7 +243,9 @@ Gemma4AudioSubSampleConvProjection::Gemma4AudioSubSampleConvProjection(
     layer1_ = this->bind_child(
         "layer1",
         std::make_shared<Gemma4AudioSubSampleLayer>(runtime, c0, c1, cfg.rms_norm_eps, cfg.dtype));
-    const size_t proj_in_dim = (c0 / 4) * c1;
+    const size_t w1 = (cfg.input_feat_size + 2 - 3) / 2 + 1;
+    const size_t w2 = (w1 + 2 - 3) / 2 + 1;
+    const size_t proj_in_dim = w2 * c1;
     input_proj_linear_ = this->bind_child(
         "input_proj_linear",
         std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
@@ -278,10 +282,10 @@ Gemma4AudioFeedForward::Gemma4AudioFeedForward(infinilm::runtime::Runtime &runti
             runtime, ffn_dim, cfg.hidden_size, cfg.use_clipped_linears, cfg.dtype));
     pre_layer_norm_ = this->bind_child(
         "pre_layer_norm",
-        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, 1e-6, cfg.dtype));
+        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
     post_layer_norm_ = this->bind_child(
         "post_layer_norm",
-        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, 1e-6, cfg.dtype));
+        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
 }
 
 infinilm::runtime::Tensor Gemma4AudioFeedForward::forward(
@@ -515,13 +519,13 @@ Gemma4AudioLayer::Gemma4AudioLayer(infinilm::runtime::Runtime &runtime, const Ge
     lconv1d_ = this->bind_child("lconv1d", std::make_shared<Gemma4AudioLightConv1d>(runtime, cfg));
     norm_pre_attn_ = this->bind_child(
         "norm_pre_attn",
-        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, 1e-6, cfg.dtype));
+        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
     norm_post_attn_ = this->bind_child(
         "norm_post_attn",
-        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, 1e-6, cfg.dtype));
+        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
     norm_out_ = this->bind_child(
         "norm_out",
-        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, 1e-6, cfg.dtype));
+        std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
 }
 
 infinilm::runtime::Tensor Gemma4AudioLayer::forward(
@@ -587,11 +591,10 @@ infinilm::runtime::Tensor Gemma4AudioModel::build_blocked_mask(
     const int64_t max_future = static_cast<int64_t>(cfg_.attention_context_right);
     const size_t context_size = chunk + static_cast<size_t>(max_past) + static_cast<size_t>(max_future);
     const size_t num_blocks = (seq_len + chunk - 1) / chunk;
-    const size_t num_heads = cfg_.num_attention_heads;
     const float invalid_val = static_cast<float>(cfg_.attention_invalid_logits_value);
 
     const size_t per_head = num_blocks * chunk * context_size;
-    std::vector<float> mask_buf(num_heads * per_head, invalid_val);
+    std::vector<float> mask_buf(per_head, invalid_val);
     for (size_t b = 0; b < num_blocks; ++b) {
         for (size_t r = 0; r < chunk; ++r) {
             const int64_t q_idx = static_cast<int64_t>(b * chunk + r);
@@ -611,11 +614,8 @@ infinilm::runtime::Tensor Gemma4AudioModel::build_blocked_mask(
             }
         }
     }
-    for (size_t h = 1; h < num_heads; ++h) {
-        std::memcpy(mask_buf.data() + h * per_head, mask_buf.data(), per_head * sizeof(float));
-    }
     return upload_f32_vector_as_dtype(
-        runtime, mask_buf, {num_heads, num_blocks, chunk, context_size}, cfg_.dtype);
+        runtime, mask_buf, {1, num_blocks, chunk, context_size}, cfg_.dtype, /*is_parameter=*/false);
 }
 
 infinilm::runtime::Tensor Gemma4AudioModel::forward(

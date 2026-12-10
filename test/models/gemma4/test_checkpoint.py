@@ -131,5 +131,29 @@ def test_gemma4_checkpoint_layout(model_dir: str):
         )
 
 
+def test_gemma4_checkpoint_remap_offline():
+    import torch
+
+    sample = {
+        "model.language_model.embed_tokens.weight": torch.zeros((8, 4)),
+        "model.language_model.layers.0.self_attn.k_proj.weight": torch.zeros((4, 4)),
+        "model.language_model.layers.1.self_attn.k_proj.weight": torch.zeros((4, 4)),
+        "model.language_model.layers.1.self_attn.v_proj.weight": torch.zeros((4, 4)),
+        "model.language_model.layers.1.layer_scalar": torch.tensor(1.0),
+    }
+    cfg = {
+        "model_type": "gemma4",
+        "tie_word_embeddings": True,
+        "text_config": {"num_hidden_layers": 2, "num_kv_shared_layers": 1},
+    }
+    remapped = _remap_gemma4(sample, cfg, defer_tie=False)
+    assert "model.language_model.layers.0.self_attn.k_proj.weight" in remapped
+    assert "model.language_model.layers.1.self_attn.k_proj.weight" not in remapped
+    assert "model.language_model.layers.1.self_attn.v_proj.weight" not in remapped
+    assert tuple(remapped["model.language_model.layers.1.layer_scalar"].shape) == (1,)
+    assert "lm_head.weight" in remapped
+
+
 def test_at_least_one_gemma4_checkpoint_present():
-    assert len(_available_models()) >= 1
+    if not _available_models():
+        pytest.skip("No local Gemma 4 checkpoints available")

@@ -269,6 +269,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     const auto shape = hidden_states->shape();
     const size_t batch_size = shape[0];
     const size_t seq_len = shape[1];
+    if (batch_size != 1) {
+        throw std::invalid_argument("Gemma4Attention currently requires batch_size == 1");
+    }
 
     // Normalize position_ids to [batch_size, seq_len]
     infinilm::runtime::Tensor pos_2d = position_ids;
