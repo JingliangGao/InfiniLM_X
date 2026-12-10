@@ -329,6 +329,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_kimi_k3,
+                _remap_gemma4,
             )
             or (
                 remapper is _remap_baichuan
@@ -1328,6 +1329,46 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_gemma4(state_dict, config=None):
+    """Keep only the text tower and hoist it to the ``model.`` prefix.
+
+    Gemma4 checkpoints store the language model under ``model.language_model``
+    and ship audio/vision towers that this text-only port does not implement.
+    Layers that share KV still carry unused k_proj/v_proj/k_norm tensors; the
+    reference module has no such parameters, so they are dropped here.
+    """
+    text_config = (config or {}).get("text_config", config or {})
+    layer_count = text_config.get("num_hidden_layers")
+    shared_layers = text_config.get("num_kv_shared_layers") or 0
+    first_shared = (
+        layer_count - shared_layers
+        if isinstance(layer_count, int) and layer_count > shared_layers
+        else None
+    )
+
+    dropped = ("audio_tower.", "vision_tower.", "embed_audio.", "embed_vision.")
+    remapped = {}
+    for key, tensor in state_dict.items():
+        if any(part in key for part in dropped):
+            continue
+        if first_shared is not None:
+            match = re.match(r"model\.(?:language_model\.)?layers\.(\d+)\.", key)
+            if (
+                match
+                and int(match.group(1)) >= first_shared
+                and re.match(
+                    r"model\.(?:language_model\.)?layers\.\d+\.self_attn\."
+                    r"(?:k_proj|v_proj|k_norm)\.",
+                    key,
+                )
+            ):
+                continue
+        if key.startswith("model.language_model."):
+            key = "model." + key[len("model.language_model.") :]
+        remapped[key] = tensor
+    return remapped
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1339,4 +1380,5 @@ _WEIGHT_REMAPPER = {
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "gemma4": _remap_gemma4,
 }

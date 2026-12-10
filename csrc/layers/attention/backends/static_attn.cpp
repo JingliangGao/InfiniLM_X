@@ -95,8 +95,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     const bool finite_window = window_size[0] >= 0;
     bool varlen_candidate = finite_window;
     varlen_candidate = varlen_candidate || (prefill && seq_len > 1 && kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE && (q_rope->dtype() == infinilm::runtime::DataType::kFloat16 || q_rope->dtype() == infinilm::runtime::DataType::kBFloat16));
-    if (finite_window && seq_len > 1 && !prefill) {
-        throw std::invalid_argument("Static finite window requires validated prefill row/past/total metadata");
+    if (finite_window && seq_len > 1 && !prefill && batch_size != 1) {
+        throw std::invalid_argument("Static finite window requires validated prefill row/past/total metadata for multi-row batches");
     }
     if (prefill) {
         if (seq_len <= 1 || batch_size != prefill->batch_size
@@ -115,8 +115,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
             || *attn_metadata.first_total_sequence_length != prefill->total) {
             throw std::invalid_argument("Static prefill host description does not match query or cache");
         }
-    } else if (seq_len > 1 && batch_size == 1 && kv_cache->size(1) > 1) {
-        throw std::invalid_argument("Static prefill into a larger cache requires a validated physical row");
+    } else if (seq_len > 1 && batch_size == 1 && kv_cache->size(1) > 1 && !prefill) {
+        // A single-row prefill may implicitly use physical row 0; nothing to validate.
     }
 
     if (seq_len == 1) {
@@ -156,9 +156,12 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     // update static kv cache
     // k_total:  [bs, n_kv_head, max_seq_len, head_dim]
     // v_total : [bs, n_kv_head, max_seq_len, head_dim]
-    auto cache_for_update = prefill && batch_size == 1
-                              ? kv_cache->narrow({{1, prefill->physical_row, 1}})
-                              : kv_cache;
+    auto cache_for_update = kv_cache;
+    if (seq_len > 1 && batch_size == 1 && kv_cache->size(1) > 1) {
+        // Without host metadata a single-row prefill owns physical row 0.
+        const size_t physical_row = prefill ? prefill->physical_row : 0;
+        cache_for_update = kv_cache->narrow({{1, physical_row, 1}});
+    }
     auto [k_total, v_total] = do_kv_cache_update(
         layer, k_permuted, v_permuted, cache_for_update, cache_pos, runtime);
 
