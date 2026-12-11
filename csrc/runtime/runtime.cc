@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "benchmark_trace.hpp"
 #include "owner_drain_fail_stop.hpp"
 
 #include "runtime/utils.hpp"
@@ -341,6 +342,7 @@ bool Runtime::retainGraphMemory(const std::shared_ptr<Memory> &memory) {
 }
 
 void Runtime::memcpyH2D(void *dst, const void *src, size_t size, bool async) {
+    benchmark_trace::record("h2d", device_, size);
     try {
         infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
         if (device_.type() == Device::Type::kCpu) {
@@ -361,6 +363,7 @@ void Runtime::memcpyH2D(void *dst, const void *src, size_t size, bool async) {
 }
 
 void Runtime::memcpyD2H(void *dst, const void *src, size_t size) {
+    benchmark_trace::record("d2h", device_, size);
     try {
         infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
         if (device_.type() == Device::Type::kCpu) {

@@ -8,6 +8,7 @@
 #include "compiler/static_batching_compiler.hpp"
 #include "nsa_run_failure.hpp"
 #include "request_sampling.hpp"
+#include "runtime/benchmark_trace.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
 #include <cstring>
@@ -651,6 +652,7 @@ void RankWorker::thread_loop() {
                     if (nsa_pool_epoch_) {
                         nsa_drain_required_ = true;
                     }
+                    infinilm::runtime::benchmark_trace::Scope trace_scope("load_weights", rank_info_.device);
                     model_->load_parameters_no_sync(*runtime_, local_params, local_params_strict);
                     runtime_->syncStream();
                     // Completion includes releasing the source owners, not only H2D.
@@ -714,6 +716,7 @@ void RankWorker::thread_loop() {
                     if (nsa_pool_epoch_) {
                         nsa_drain_required_ = true;
                     }
+                    infinilm::runtime::benchmark_trace::Scope trace_scope("post_load", rank_info_.device);
                     model_->process_weights_after_loading(*runtime_, infinilm_config_->pre_transpose);
                     runtime_->syncStream();
                     runtime_->trimMemory();
@@ -931,7 +934,14 @@ void RankWorker::thread_loop() {
                                             effective_args.block_tables, local_args.slot_mapping);
                                     }
                                 }
-                                auto model_output = model_->forward(model_args, forward_context_);
+                                auto model_output = [&] {
+                                    const bool decode = model_args.input_ids && model_args.input_ids.value()->ndim() == 2
+                                                     && model_args.input_ids.value()->size(1) == 1
+                                                     && forward_context_.attn_metadata.first_past_sequence_length.value_or(0) > 0;
+                                    infinilm::runtime::benchmark_trace::Scope trace_scope(
+                                        decode ? "decode" : "prefill", rank_info_.device);
+                                    return model_->forward(model_args, forward_context_);
+                                }();
                                 logits = model_output.logits;
                                 hidden_states = model_output.hidden_states;
                             }
@@ -968,6 +978,7 @@ void RankWorker::thread_loop() {
 
                             // Random sampling (rank 0 only)
                             if (rank_info_.tp_rank == 0) {
+                                infinilm::runtime::benchmark_trace::Scope trace_scope("sampling", rank_info_.device);
                                 auto temperature{local_args.temperature};
                                 auto top_p{local_args.top_p};
                                 auto top_k{local_args.top_k};

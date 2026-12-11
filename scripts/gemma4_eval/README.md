@@ -1,0 +1,94 @@
+# Gemma 4 benchmark and correctness checks
+
+Use the released `gemma4_eval_package` as input. The runner reads the original
+benchmark JSON, text prompts and media manifest, and verifies the media files
+against the published checksums. Run from a checkout with a built and installed
+InfiniLM that includes the benchmark trace scopes, registers Gemma 4, and loads
+the target device providers. Use the same checkpoint files for both engines.
+
+## Full suite
+
+```bash
+python scripts/gemma4_eval/run.py suite --eval-root /data/eval_gemma4 \
+    --model /data/models/gemma-4-E2B-it --output results/e2b
+```
+
+The suite launches each mode in its own process and writes its exit code to
+`suite.json`. For 31B, use `--tp 2 --hf-device-map balanced`. Set the experiment
+options once when launching the suite.
+
+## Performance and trace
+
+```bash
+BENCH=scripts/gemma4_eval/run.py
+EVAL=/data/eval_gemma4
+MODEL=/data/models/gemma-4-E2B-it
+
+python "$BENCH" performance --eval-root "$EVAL" --model "$MODEL" --output results/e2b/perf
+python "$BENCH" trace --eval-root "$EVAL" --model "$MODEL" --output results/e2b/trace
+```
+
+The defaults are MetaX, TP=1, static KV cache and greedy decoding. Use
+`--tp 2` for a double-GPU run and `--device cuda` for NVIDIA. Each model runs
+the modalities in its configuration. Repeat `--modality` to choose a subset.
+Set `--cache-len`, `--pre-transpose` and `--weight-load-mode` to match the
+experiment. The script reads the official warmup, repeat, prompt length and
+output token settings. Text uses the official
+repeated fox sentence. The report also saves the actual token count after
+the chat template. The official HTTP evaluator remains the source for scores
+that include server and network overhead.
+
+`performance.csv` contains medians by modality. `performance.json` includes
+every measured run, token timestamps, model load time, the experiment and
+environment, and device snapshots before loading, after loading and after runs.
+Each memory snapshot reports usage at one sampled instant.
+
+| Metric | Measurement |
+| --- | --- |
+| Model load | Host wall time through `LLM` initialization, including weights, cache and processor |
+| TTFT | Local chat entry until the first token is published, including input preparation |
+| Prefill | First prefill execution through the model runner, including input assembly and first-token sampling |
+| TPOT | Time from first to last token divided by the number of intervals |
+| TPOT p50 and p90 | Percentiles over inter-token intervals in a measured run |
+| Prefill throughput | Actual prompt tokens divided by prefill time |
+| Decode throughput | Tokens after the first divided by first-to-last token time |
+| End-to-end time and throughput | Local chat wall time and completion tokens divided by that time |
+
+`trace` runs in a separate process with eager execution. It writes the raw
+InfiniOps call stream alongside native per-device scopes for weight loading,
+post-load work, prefill, decode and sampling. The trace also records CCL
+collectives and runtime host transfers. `trace_summary.json` reports observed
+operator calls by implementation, per-workload phase coverage and
+device-to-host transfers during critical phases. Native events carry host
+timestamps. Use a device profiler for kernel durations. `--require-clean-trace`
+makes critical-phase readback fail the command. Inspect the raw log when
+reasoning about metadata reads or uninstrumented host code.
+Operator trace and transfer evidence cover instrumented paths in the selected
+workload. Additional model-specific code that bypasses these boundaries needs
+source inspection or platform profiling to establish complete device residency.
+
+## Transformers comparison
+
+```bash
+python "$BENCH" capture --eval-root "$EVAL" --model "$MODEL" --output results/e2b/native
+python "$BENCH" reference --eval-root "$EVAL" --model "$MODEL" \
+    --hf-device cuda --output results/e2b/hf
+python "$BENCH" compare --capture-dir results/e2b/native --reference-dir results/e2b/hf \
+    --output results/e2b/parity --require-token-match
+```
+
+Run the two engines separately so the checkpoint can reuse GPU memory. The
+reference uses Transformers eager BF16 and FFmpeg for audio. Use
+`--hf-device-map balanced` with Accelerate when the reference needs two devices.
+`--compare-tokens` applies the same output limit to both captures. The default
+uses the official correctness limits, 256 for text and 128 for media. Each
+capture stores full FP32 logits rows and can use several GB of disk.
+
+`comparison.json` reports input ID matches, raw token IDs by output position,
+the matched sequence prefix, and logits RMSE, MAE, maximum absolute error and
+HF-token logit delta for positions with identical token history. The first
+divergent prediction is included in the logits comparison. Later predictions
+reflect different contexts, so those rows show token IDs and the context flag.
+Model metadata is hashed and checkpoint shards are identified by file name and
+size. Use the same checkpoint copy for strict numerical experiments.
+The official text substring result is also recorded separately.
