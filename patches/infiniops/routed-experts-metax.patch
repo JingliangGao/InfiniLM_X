@@ -1,0 +1,350 @@
+diff --git a/src/base/routed_experts.h b/src/base/routed_experts.h
+new file mode 100644
+index 0000000..00630df
+--- /dev/null
++++ b/src/base/routed_experts.h
+@@ -0,0 +1,51 @@
++#pragma once
++
++#include <cassert>
++#include <string>
++
++#include "operator.h"
++
++namespace infini::ops {
++
++// Mirrors the input contract of vLLM fused_experts for an unsharded expert bank.
++// Routing IDs must be in [0, num_experts).
++class RoutedExperts : public Operator<RoutedExperts> {
++ public:
++  RoutedExperts(const Tensor hidden, const Tensor gate_up, const Tensor down,
++                const Tensor scores, const Tensor ids,
++                const std::string activation, Tensor out)
++      : tokens_(hidden.size(0)),
++        experts_(gate_up.size(0)),
++        top_k_(ids.size(1)),
++        hidden_(hidden.size(1)),
++        intermediate_(down.size(2)) {
++    assert(hidden.ndim() == 2 && gate_up.ndim() == 3 && down.ndim() == 3);
++    assert(scores.ndim() == 2 && ids.ndim() == 2);
++    assert(ids.shape() == scores.shape() && ids.size(0) == tokens_);
++    assert(tokens_ > 0 && experts_ > 0 && top_k_ > 0 && top_k_ <= experts_);
++    assert(gate_up.size(1) == 2 * intermediate_ && gate_up.size(2) == hidden_);
++    assert(down.size(0) == experts_ && down.size(1) == hidden_);
++    assert(hidden.shape() == out.shape() && hidden.dtype() == out.dtype());
++    assert(hidden.dtype() == gate_up.dtype() && hidden.dtype() == down.dtype());
++    assert(scores.dtype() == DataType::kFloat32 && ids.dtype() == DataType::kInt32);
++    assert(activation == "gelu_tanh");
++    assert(hidden.device() == gate_up.device() && hidden.device() == down.device());
++    assert(hidden.device() == scores.device() && hidden.device() == ids.device());
++    assert(hidden.device() == out.device());
++    assert(hidden.IsContiguous() && gate_up.IsContiguous() && down.IsContiguous());
++    assert(ids.IsContiguous() && scores.IsContiguous() && out.IsContiguous());
++  }
++
++  virtual void operator()(const Tensor hidden, const Tensor gate_up, const Tensor down,
++                          const Tensor scores, const Tensor ids,
++                          const std::string activation, Tensor out) const = 0;
++
++ protected:
++  Tensor::Size tokens_;
++  Tensor::Size experts_;
++  Tensor::Size top_k_;
++  Tensor::Size hidden_;
++  Tensor::Size intermediate_;
++};
++
++}  // namespace infini::ops
+diff --git a/src/native/cuda/metax/ops/routed_experts/kernel.h b/src/native/cuda/metax/ops/routed_experts/kernel.h
+new file mode 100644
+index 0000000..177bbbe
+--- /dev/null
++++ b/src/native/cuda/metax/ops/routed_experts/kernel.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include <stdexcept>
++
++#include "base/routed_experts.h"
++#include "native/cuda/metax/ops/routed_experts/kernel.cuh"
++
++namespace infini::ops {
++
++template <>
++class Operator<RoutedExperts, Device::Type::kMetax, 0> : public RoutedExperts {
++ public:
++  Operator(const Tensor hidden, const Tensor gate_up, const Tensor down,
++           const Tensor scores, const Tensor ids, const std::string activation,
++           Tensor out)
++      : RoutedExperts(hidden, gate_up, down, scores, ids, activation, out) {
++    if (hidden.dtype() != DataType::kBFloat16 || activation != "gelu_tanh" ||
++        !shape().Valid()) {
++      throw std::invalid_argument("MetaX RoutedExperts requires BF16 and gelu_tanh.");
++    }
++  }
++
++  size_t workspace_size_in_bytes() const override {
++    return metax_routed_experts::Workspace(nullptr, shape()).bytes;
++  }
++
++  bool capture_safe() const override { return false; }
++
++  void operator()(const Tensor hidden, const Tensor gate_up, const Tensor down,
++                  const Tensor scores, const Tensor ids, const std::string activation,
++                  Tensor out) const override {
++    const auto dims = shape();
++    const auto result = metax_routed_experts::Forward(
++        Handle().value, static_cast<mcStream_t>(stream_),
++        static_cast<const uint16_t *>(hidden.data()),
++        static_cast<const uint16_t *>(gate_up.data()),
++        static_cast<const uint16_t *>(down.data()), static_cast<const int *>(ids.data()),
++        static_cast<const float *>(scores.data()), dims.tokens, dims.experts, dims.top_k,
++        dims.hidden, dims.intermediate, static_cast<char *>(workspace_), workspace_size_in_bytes_,
++        static_cast<uint16_t *>(out.data()));
++    if (result != MCBLAS_STATUS_SUCCESS) {
++      throw std::runtime_error("MetaX RoutedExperts execution failed. MACA status " +
++                               std::to_string(result));
++    }
++  }
++
++ private:
++  struct BlasHandle {
++    mcblasHandle_t value{};
++    BlasHandle() {
++      if (mcblasCreate(&value) != MCBLAS_STATUS_SUCCESS) {
++        throw std::runtime_error("Failed to initialize the MetaX BLAS handle.");
++      }
++    }
++    ~BlasHandle() { mcblasDestroy(value); }
++  };
++
++  static BlasHandle &Handle() {
++    thread_local BlasHandle handle;
++    return handle;
++  }
++
++  metax_routed_experts::Shape shape() const {
++    return {static_cast<int>(tokens_), static_cast<int>(experts_),
++            static_cast<int>(top_k_), static_cast<int>(hidden_),
++            static_cast<int>(intermediate_)};
++  }
++};
++
++}  // namespace infini::ops
+diff --git a/src/native/cuda/metax/ops/routed_experts/kernel.cuh b/src/native/cuda/metax/ops/routed_experts/kernel.cuh
+new file mode 100644
+index 0000000..d9942cb
+--- /dev/null
++++ b/src/native/cuda/metax/ops/routed_experts/kernel.cuh
+@@ -0,0 +1,211 @@
++#pragma once
++
++#include <mcr/mc_runtime.h>
++#include <mcblas/mcblas.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace infini::ops::metax_routed_experts {
++constexpr int kThreads = 256;
++constexpr int kTile = 16;
++
++struct Shape {
++  int tokens, experts, top_k, hidden, intermediate;
++
++  bool Valid() const {
++    return tokens > 0 && experts > 0 && top_k > 0 && top_k <= experts &&
++           hidden > 0 && intermediate > 0 &&
++           static_cast<int64_t>(tokens) * top_k <= std::numeric_limits<int>::max() / kTile;
++  }
++  int Routes() const { return tokens * top_k; }
++  int Tile() const { return tokens == 1 ? 1 : kTile; }
++  int Blocks() const {
++    if (tokens == 1) return top_k;
++    return (Routes() + kTile - 1) / kTile + std::min(experts, Routes()) - 1;
++  }
++};
++
++template <class T>
++T *Reserve(char *base, size_t &bytes, size_t count) {
++  const size_t start = bytes;
++  bytes += (count * sizeof(T) + 255) & ~size_t(255);
++  return base == nullptr ? nullptr : reinterpret_cast<T *>(base + start);
++}
++
++struct Workspace {
++  int *counts, *offsets, *block_experts, *packed_routes, *route_to_slot;
++  uint16_t *packed_input, *gate_up, *activated, *down;
++  const void **a, **b;
++  void **c;
++  size_t bytes = 0;
++
++  Workspace(char *base, Shape shape) {
++    const size_t blocks = shape.Blocks();
++    const size_t slots = blocks * shape.Tile();
++    counts = Reserve<int>(base, bytes, shape.experts);
++    offsets = Reserve<int>(base, bytes, shape.experts);
++    block_experts = Reserve<int>(base, bytes, blocks);
++    packed_routes = Reserve<int>(base, bytes, slots);
++    route_to_slot = Reserve<int>(base, bytes, shape.Routes());
++    packed_input = Reserve<uint16_t>(base, bytes, slots * shape.hidden);
++    gate_up = Reserve<uint16_t>(base, bytes, slots * shape.intermediate * 2);
++    activated = Reserve<uint16_t>(base, bytes, slots * shape.intermediate);
++    down = Reserve<uint16_t>(base, bytes, slots * shape.hidden);
++    a = Reserve<const void *>(base, bytes, blocks);
++    b = Reserve<const void *>(base, bytes, blocks);
++    c = Reserve<void *>(base, bytes, blocks);
++  }
++};
++
++__device__ inline float Unpack(uint16_t value) {
++  return __uint_as_float(static_cast<uint32_t>(value) << 16);
++}
++
++__device__ inline uint16_t Pack(float value) {
++  const auto bits = __float_as_uint(value);
++  if ((bits & 0x7fffffffU) > 0x7f800000U) return static_cast<uint16_t>((bits >> 16) | 0x40);
++  return static_cast<uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
++}
++
++static __global__ void CountRoutes(const int *ids, int routes, int experts, int *counts) {
++  const int expert = blockIdx.x * blockDim.x + threadIdx.x;
++  if (expert >= experts) return;
++  int count = 0;
++  for (int route = 0; route < routes; ++route) count += ids[route] == expert;
++  counts[expert] = count;
++}
++
++static __global__ void BuildOffsets(const int *counts, int experts, int *offsets) {
++  int next = 0;
++  for (int expert = 0; expert < experts; ++expert) {
++    offsets[expert] = next;
++    next += (counts[expert] + kTile - 1) / kTile;
++  }
++}
++
++static __global__ void AssignSlots(const int *ids, const int *counts, const int *offsets, int routes,
++                            int experts, int *block_experts, int *packed_routes, int *route_to_slot) {
++  const int expert = blockIdx.x * blockDim.x + threadIdx.x;
++  if (expert >= experts || counts[expert] == 0) return;
++  const int first = offsets[expert];
++  const int blocks = (counts[expert] + kTile - 1) / kTile;
++  for (int block = first; block < first + blocks; ++block) block_experts[block] = expert;
++  int slot = first * kTile;
++  for (int route = 0; route < routes; ++route) {
++    if (ids[route] == expert) {
++      packed_routes[slot] = route;
++      route_to_slot[route] = slot++;
++    }
++  }
++}
++
++static __global__ void PackInput(const uint16_t *input, const int *packed_routes, int hidden, int top_k,
++                          uint16_t *packed_input) {
++  const int slot = blockIdx.x;
++  const int route = packed_routes[slot];
++  for (int column = threadIdx.x; column < hidden; column += blockDim.x) {
++    packed_input[static_cast<size_t>(slot) * hidden + column] =
++        route < 0 ? 0 : input[static_cast<size_t>(route / top_k) * hidden + column];
++  }
++}
++
++static __global__ void SetPointers(const int *block_experts, int blocks, int tile, bool shared_input,
++                            int in, int out, const uint16_t *weights, const uint16_t *input,
++                            uint16_t *output, const void **a, const void **b, void **c) {
++  const int block = blockIdx.x * blockDim.x + threadIdx.x;
++  if (block >= blocks) return;
++  const int expert = block_experts[block] < 0 ? 0 : block_experts[block];
++  a[block] = weights + static_cast<size_t>(expert) * in * out;
++  b[block] = input + (shared_input ? 0 : static_cast<size_t>(block) * tile * in);
++  c[block] = output + static_cast<size_t>(block) * tile * out;
++}
++
++static __global__ void Activate(const uint16_t *gate_up, int intermediate, uint16_t *activated) {
++  const int slot = blockIdx.x;
++  const auto *input = gate_up + static_cast<size_t>(slot) * 2 * intermediate;
++  for (int index = threadIdx.x; index < intermediate; index += blockDim.x) {
++    const float gate = Unpack(input[index]);
++    const float activated_gate = 0.5f * gate *
++        (1.0f + tanhf(0.7978845608028654f * (gate + 0.044715f * gate * gate * gate)));
++    const float rounded = Unpack(Pack(activated_gate));
++    activated[static_cast<size_t>(slot) * intermediate + index] =
++        Pack(rounded * Unpack(input[index + intermediate]));
++  }
++}
++
++static __global__ void Combine(const uint16_t *down, const int *route_to_slot, const float *scores,
++                        int top_k, int hidden, uint16_t *output) {
++  const int token = blockIdx.x;
++  for (int column = threadIdx.x; column < hidden; column += blockDim.x) {
++    float total = 0;
++    for (int k = 0; k < top_k; ++k) {
++      const int route = token * top_k + k;
++      const int slot = route_to_slot == nullptr ? route : route_to_slot[route];
++      total += scores[route] * Unpack(down[static_cast<size_t>(slot) * hidden + column]);
++    }
++    output[static_cast<size_t>(token) * hidden + column] = Pack(total);
++  }
++}
++
++inline mcblasStatus_t Project(mcblasHandle_t blas, mcStream_t stream, int blocks, int tile,
++                       const int *block_experts, bool shared_input, int in, int out,
++                       const uint16_t *weights, const uint16_t *input, uint16_t *output,
++                       const Workspace &ws) {
++  SetPointers<<<(blocks + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
++      block_experts, blocks, tile, shared_input, in, out, weights, input, output,
++      ws.a, ws.b, ws.c);
++  if (mcGetLastError() != mcSuccess) return MCBLAS_STATUS_EXECUTION_FAILED;
++  const float alpha = 1.0f, beta = 0.0f;
++  return mcblasGemmBatchedEx(blas, MCBLAS_OP_T, MCBLAS_OP_N, out, tile, in, &alpha,
++                             ws.a, MACA_R_16BF, in, ws.b, MACA_R_16BF, in, &beta,
++                             ws.c, MACA_R_16BF, out, blocks, MCBLAS_COMPUTE_32F, MCBLAS_GEMM_DEFAULT);
++}
++
++inline int Forward(
++    mcblasHandle_t blas, mcStream_t stream, const uint16_t *input, const uint16_t *gate_up,
++    const uint16_t *down, const int *ids, const float *scores, int tokens, int experts,
++    int top_k, int hidden, int intermediate, char *workspace, size_t bytes, uint16_t *output) {
++  const Shape shape{tokens, experts, top_k, hidden, intermediate};
++  if (!shape.Valid() || !workspace) return MCBLAS_STATUS_INVALID_VALUE;
++  const Workspace ws(workspace, shape);
++  if (bytes < ws.bytes) return MCBLAS_STATUS_INVALID_VALUE;
++  auto status = mcblasSetStream(blas, stream);
++  if (status != MCBLAS_STATUS_SUCCESS) return status;
++  const int blocks = shape.Blocks();
++  const int slots = blocks * shape.Tile();
++  const int *block_experts = ids;
++  const uint16_t *packed_input = input;
++  if (tokens > 1) {
++    if (mcMemsetAsync(ws.block_experts, 0xff, blocks * sizeof(int), stream) != mcSuccess ||
++        mcMemsetAsync(ws.packed_routes, 0xff, slots * sizeof(int), stream) != mcSuccess) {
++      return MCBLAS_STATUS_EXECUTION_FAILED;
++    }
++    const int expert_grid = (experts + kThreads - 1) / kThreads;
++    CountRoutes<<<expert_grid, kThreads, 0, stream>>>(ids, shape.Routes(), experts, ws.counts);
++    BuildOffsets<<<1, 1, 0, stream>>>(ws.counts, experts, ws.offsets);
++    AssignSlots<<<expert_grid, kThreads, 0, stream>>>(
++        ids, ws.counts, ws.offsets, shape.Routes(), experts, ws.block_experts, ws.packed_routes,
++        ws.route_to_slot);
++    PackInput<<<slots, kThreads, 0, stream>>>(input, ws.packed_routes, hidden, top_k, ws.packed_input);
++    if (mcGetLastError() != mcSuccess) return MCBLAS_STATUS_EXECUTION_FAILED;
++    block_experts = ws.block_experts;
++    packed_input = ws.packed_input;
++  }
++  status = Project(blas, stream, blocks, shape.Tile(), block_experts, tokens == 1, hidden,
++                   2 * intermediate, gate_up, packed_input, ws.gate_up, ws);
++  if (status != MCBLAS_STATUS_SUCCESS) return status;
++  Activate<<<slots, kThreads, 0, stream>>>(ws.gate_up, intermediate, ws.activated);
++  if (mcGetLastError() != mcSuccess) return MCBLAS_STATUS_EXECUTION_FAILED;
++  status = Project(blas, stream, blocks, shape.Tile(), block_experts, false, intermediate, hidden,
++                   down, ws.activated, ws.down, ws);
++  if (status != MCBLAS_STATUS_SUCCESS) return status;
++  Combine<<<tokens, kThreads, 0, stream>>>(
++      ws.down, tokens == 1 ? nullptr : ws.route_to_slot, scores, top_k, hidden, output);
++  return mcGetLastError() == mcSuccess ? MCBLAS_STATUS_SUCCESS : MCBLAS_STATUS_EXECUTION_FAILED;
++}
++
++}  // namespace infini::ops::metax_routed_experts

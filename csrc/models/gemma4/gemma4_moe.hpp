@@ -14,6 +14,8 @@ namespace infinilm::models::gemma4 {
 struct Gemma4RouterOutput {
     size_t num_tokens{0};
     size_t top_k{0};
+    infinilm::runtime::Tensor device_scores;
+    infinilm::runtime::Tensor device_ids;
     std::vector<float> topk_weights;
     std::vector<int32_t> topk_indices;
 };

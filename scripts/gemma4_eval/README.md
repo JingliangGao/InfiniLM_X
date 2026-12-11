@@ -17,6 +17,42 @@ The suite launches each mode in its own process and writes its exit code to
 `suite.json`. For 31B, use `--tp 2 --hf-device-map balanced`. Set the experiment
 options once when launching the suite.
 
+## C550 routed experts for 26B-A4B
+
+The device-routed BF16 build uses the InfiniOps patch under
+`patches/infiniops/routed-experts-metax.patch` on InfiniOps
+`c81cd47117ca87bc7675c18117bb43eb25301670`. The operator follows the
+unsharded routed-expert input contract in vLLM `fused_experts` and the
+Gemma 4 expert activation and output in Transformers `Gemma4TextExperts`.
+Apply it in a pinned InfiniOps source checkout. Use a separate install prefix
+and include `routed_experts` in the MetaX operator profile:
+
+```bash
+ROOT=$(pwd)  # InfiniLM checkout
+git -C "$OPS_SRC" apply "$ROOT/patches/infiniops/routed-experts-metax.patch"
+python - "$ROOT/docs/ops_metax_gemma4.json" "$OPS_PROFILE" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+profile = json.loads(Path(sys.argv[1]).read_text())
+profile["routed_experts"] = {"implementations": [0]}
+Path(sys.argv[2]).write_text(json.dumps(profile, indent=2) + "\n")
+PYTHON
+```
+
+Pass `-DINFINI_OPS_OPS="$OPS_PROFILE"` to the InfiniOps build and build
+InfiniLM with its installed headers and library. At runtime, use the same
+InfiniOps library. The unified trace should record `RoutedExperts` on
+MetaX. Builds against the pinned headers without the patch use the
+existing MoE path.
+
+```bash
+python scripts/gemma4_eval/run.py suite --eval-root /data/eval_gemma4 \
+    --model /data/models/gemma-4-26B-A4B-it --device metax --tp 1 \
+    --trace-tokens 8 --compare-tokens 8 --output results/26b-routed
+```
+
 ## Performance and trace
 
 ```bash

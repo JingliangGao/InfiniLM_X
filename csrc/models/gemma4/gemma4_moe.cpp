@@ -1,5 +1,10 @@
 #include "gemma4_moe.hpp"
 
+#if __has_include("base/routed_experts.h")
+#include "base/routed_experts.h"
+#define INFINILM_HAS_ROUTED_EXPERTS 1
+#endif
+
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "runtime/runtime.hpp"
@@ -263,11 +268,19 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
         INFINILM_TRACE_OP(Embedding, gathered_scale);
         gpu_mul_inplace(runtime, scores, gathered_scale->view({ntokens, top_k_experts_}));
     }
-    runtime.syncStream();
-
     Gemma4RouterOutput out;
     out.num_tokens = ntokens;
     out.top_k = top_k_experts_;
+#if defined(INFINILM_HAS_ROUTED_EXPERTS)
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kMetax
+        && dtype_ == infinilm::runtime::DataType::kBFloat16) {
+        out.device_scores = scores;
+        out.device_ids = indices;
+        return out;
+    }
+#endif
+
+    runtime.syncStream();
     out.topk_weights.resize(nk);
     out.topk_indices.resize(nk);
     if (scores->device().type() == infinilm::runtime::Device::Type::kCpu) {
@@ -310,6 +323,19 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
 
     auto gu_bank = gate_up_proj_.tensor();
     auto dn_bank = down_proj_.tensor();
+
+#if defined(INFINILM_HAS_ROUTED_EXPERTS)
+    if (routing.device_ids) {
+        auto output = infinilm::runtime::Tensor::empty(runtime, {n, hidden_size_}, dtype_);
+        infinilm::execution::submit<infini::ops::RoutedExperts>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::RoutedExperts::DefaultConfig(runtime.device().type()),
+            hidden_states_2d, gu_bank, dn_bank, routing.device_scores, routing.device_ids,
+            std::string("gelu_tanh"), output);
+        INFINILM_TRACE_OP(RoutedExperts, output);
+        return output;
+    }
+#endif
 
     // Decode fast path (N == 1): no gather/unpermute overhead, single reusable buffer y_e + in-place add.
     if (n == 1) {
