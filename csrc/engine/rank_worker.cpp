@@ -916,17 +916,20 @@ void RankWorker::thread_loop() {
                                     }
                                     const auto capacity = (*cache)->size(1);
                                     const auto page_size = (*cache)->size(3);
-                                    for (const auto &layer_cache : forward_context_.kv_cache_vec) {
-                                        if (layer_cache && (layer_cache->ndim() != 5 || layer_cache->size(1) != capacity || layer_cache->size(3) != page_size)) {
-                                            throw std::invalid_argument("Static prefill requires matching cache row layouts");
+                                    // Single-row eager attention can use row zero without extra host metadata.
+                                    if (capacity > 1 || model_->supports_kv_only_prepare()) {
+                                        for (const auto &layer_cache : forward_context_.kv_cache_vec) {
+                                            if (layer_cache && (layer_cache->ndim() != 5 || layer_cache->size(1) != capacity || layer_cache->size(3) != page_size)) {
+                                                throw std::invalid_argument("Static prefill requires matching cache row layouts");
+                                            }
                                         }
+                                        forward_context_.attn_metadata.static_prefill_host = describe_static_prefill(
+                                            batch, query_length, capacity, page_size,
+                                            *effective_args.past_sequence_lengths,
+                                            *effective_args.total_sequence_lengths,
+                                            effective_args.input_offsets, local_args.cu_seqlens,
+                                            effective_args.block_tables, local_args.slot_mapping);
                                     }
-                                    forward_context_.attn_metadata.static_prefill_host = describe_static_prefill(
-                                        batch, query_length, capacity, page_size,
-                                        *effective_args.past_sequence_lengths,
-                                        *effective_args.total_sequence_lengths,
-                                        effective_args.input_offsets, local_args.cu_seqlens,
-                                        effective_args.block_tables, local_args.slot_mapping);
                                 }
                                 auto model_output = model_->forward(model_args, forward_context_);
                                 logits = model_output.logits;
