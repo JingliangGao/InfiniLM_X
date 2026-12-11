@@ -901,7 +901,7 @@ void RankWorker::thread_loop() {
                                     }
                                 }
                                 if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
-                                    && model_->supports_kv_only_prepare()
+                                    && model_->needs_static_prefill_metadata()
                                     && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
                                     && model_args.input_ids && model_args.input_ids.value()->ndim() == 2
                                     && model_args.input_ids.value()->size(1) > 1) {

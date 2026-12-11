@@ -199,6 +199,9 @@ public:
                 || total[i] != past[i] + 1) {
                 throw std::invalid_argument("static decode requires total length = past + 1 inside its cache row");
             }
+            if (i == 0) {
+                description.first_physical_row = static_cast<size_t>(row);
+            }
             blocks[i] = row;
             slots[i] = static_cast<int64_t>(static_cast<size_t>(row) * page_size_
                                             + static_cast<size_t>(past[i]));

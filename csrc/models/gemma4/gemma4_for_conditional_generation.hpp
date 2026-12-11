@@ -46,6 +46,8 @@ public:
                                    infinilm::backends::AttentionBackend attention_backend,
                                    const infinilm::layers::moe::EPConfig &ep);
 
+    bool needs_static_prefill_metadata() const override { return true; }
+
     Output forward(const Input &input,
                    infinilm::global_state::ForwardContext &forward_context) const override;
 

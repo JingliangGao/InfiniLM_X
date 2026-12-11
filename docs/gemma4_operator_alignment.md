@@ -1,6 +1,6 @@
 # Gemma 4 算子与模块对齐说明 (`modeling_gemma4.py` -> MetaX InfiniLM C++)
 
-本文档记录 `model_type = gemma4` 在 InfiniLM 中的配置驱动（Config-Driven）C++ 实现与 HuggingFace `transformers/models/gemma4/modeling_gemma4.py` 的逐模块/逐算子对齐关系。所有运行时关键计算均通过 InfiniCore / InfiniOps 在 **沐曦 C550**（及 C500 `metax`）GPU 上原生执行，无算子级 CPU fallback。
+本文档记录 `model_type = gemma4` 在 InfiniLM 中的配置驱动（Config-Driven）C++ 实现与 HuggingFace `transformers/models/gemma4/modeling_gemma4.py` 的逐模块/逐算子对齐关系。模型张量算子通过 InfiniCore / InfiniOps 提交到 MetaX。当前 26B-A4B 仍在主机分桶专家路由，因此算子跟踪通过后还需验证专家分发驻留设备。
 
 ---
 
@@ -66,6 +66,9 @@
 ---
 
 ## 4. 零 CPU Fallback 验证方法
+
+在编译锁定版本的 InfiniOps 时，通过 `-DINFINI_OPS_OPS=/绝对路径/InfiniLM/docs/ops_metax_gemma4.json` 选择 [Gemma 4 MetaX 配置](ops_metax_gemma4.json)。
+ `Convolution`、`LayerNorm`、`ReLU`、`SiLU`，以及 MoE 路由所需的 `TopkSoftmax` 均启用实现 0。运行测试时须加载此次构建的 `libinfiniops.so`。
 
 通过 `INFINI_OPS_TRACE_CALLS=1` 运行文本、图文、音文及 MoE 单元测试，断言全部算子 `device_type` 集合严格等于 `{"metax"}`：
 
