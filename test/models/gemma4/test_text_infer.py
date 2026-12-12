@@ -27,7 +27,8 @@ def _prompts_path():
     return primary if primary.exists() else Path(LEGACY_PROMPTS_JSON)
 
 
-def test_gemma4_e2b_text_single_prompt():
+@pytest.mark.parametrize("cache_capacity", [1, 2])
+def test_gemma4_e2b_text_single_prompt(cache_capacity):
     model_dir = _model_dir()
     if not (model_dir / "model.safetensors").exists():
         pytest.skip(f"Gemma 4 E2B weights not found at {model_dir}")
@@ -36,6 +37,8 @@ def test_gemma4_e2b_text_single_prompt():
         model_path=str(model_dir),
         device="metax",
         cache_type="static",
+        static_cache_capacity=cache_capacity,
+        max_cache_len=128,
         max_batch_size=1,
         max_tokens=32,
         temperature=0.0,

@@ -328,9 +328,16 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     auto kv_cache = forward_context.kv_cache_vec.at(kv_source_layer_idx_);
     const auto &prefill = attn_meta.static_prefill_host;
-    auto cache_view = (prefill && batch_size == 1)
-                        ? kv_cache->narrow({{1, prefill->physical_row, 1}})
-                        : kv_cache;
+    const auto &decode = attn_meta.static_decode_host;
+    size_t physical_row = 0;
+    if (seq_len > 1 && prefill) {
+        physical_row = prefill->physical_row;
+    } else if (seq_len == 1 && decode) {
+        physical_row = decode->first_physical_row;
+    } else if (kv_cache->size(1) != 1) {
+        throw std::invalid_argument("Gemma4Attention needs a validated row for a multi-row static cache");
+    }
+    auto cache_view = kv_cache->narrow({{1, physical_row, 1}});
     auto k_cache_layer = cache_view->narrow({{0, 0, 1}})->squeeze(0); // [B, H_kv, max_len, head_dim]
     auto v_cache_layer = cache_view->narrow({{0, 1, 1}})->squeeze(0);
 
@@ -421,7 +428,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
             runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
             mask, diag_hi + 1, mask);
 
-        if (vision_spans.empty()) {
+        if (!is_sliding_ || vision_spans.empty()) {
             infinilm::execution::submit<infini::ops::Tril>(
                 runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
                 attn_softmax, diag_hi, attn_softmax);
@@ -447,6 +454,16 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
                 }
             }
         } else {
+            // Apply the vision overlay before intersecting it with the sliding window.
+            for (const auto &span : vision_spans) {
+                if (span.second > span.first && span.second <= seq_len && cache_pos + span.second <= kv_len) {
+                    const size_t span_len = span.second - span.first;
+                    auto sub_mask = mask->narrow({{0, span.first, span_len}, {1, cache_pos + span.first, span_len}});
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                        sub_mask, 0.0, sub_mask);
+                }
+            }
             if (is_sliding_ && sliding_window_ > 0) {
                 const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
                 if (diag_low >= -rows + 1) {
@@ -460,15 +477,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
                     infinilm::execution::submit<infini::ops::Add>(
                         runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
                         mask, win_mask, mask);
-                }
-            }
-            for (const auto &span : vision_spans) {
-                if (span.second > span.first && span.second <= seq_len && cache_pos + span.second <= kv_len) {
-                    const size_t span_len = span.second - span.first;
-                    auto sub_mask = mask->narrow({{0, span.first, span_len}, {1, cache_pos + span.first, span_len}});
-                    infinilm::execution::submit<infini::ops::Fill>(
-                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-                        sub_mask, 0.0, sub_mask);
                 }
             }
             infinilm::execution::submit<infini::ops::Add>(

@@ -22,7 +22,9 @@
     "public_api_only": true
   },
   "convolution": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "copy": {
     "implementations": [
@@ -70,7 +72,9 @@
     "public_api_only": true
   },
   "layer_norm": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "mamba_selective_scan": {
     "public_api_only": true
@@ -114,7 +118,9 @@
     "public_api_only": true
   },
   "relu": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "reshape_and_cache_flash": {
     "public_api_only": true
@@ -141,7 +147,9 @@
     ]
   },
   "silu": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "silu_and_mul": {
     "implementations": [
@@ -166,7 +174,9 @@
     "public_api_only": true
   },
   "topk_softmax": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "trans_matmul_weight_nz": {
     "public_api_only": true

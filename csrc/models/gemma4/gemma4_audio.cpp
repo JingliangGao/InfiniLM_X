@@ -607,7 +607,8 @@ infinilm::runtime::Tensor Gemma4AudioModel::build_blocked_mask(
                     continue;
                 }
                 const int64_t dist = q_idx - kv_idx;
-                const bool ok = (dist >= 0 && dist <= max_past) || (dist < 0 && -dist <= max_future);
+                // Transformers uses exclusive window limits on both sides.
+                const bool ok = (dist >= 0 && dist < max_past) || (dist < 0 && -dist < max_future);
                 if (ok) {
                     mask_buf[(b * chunk + r) * context_size + c] = 0.0f;
                 }

@@ -16,6 +16,7 @@ namespace infinilm::global_state {
 struct StaticDecodeHostDescription {
     bool identity_rows{true};
     bool uniform_lengths{true};
+    size_t first_physical_row{};
 };
 
 // Validated once from CPU metadata before an eager rectangular prefill.  A

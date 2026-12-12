@@ -1,6 +1,6 @@
 # Gemma 4 算子与模块对齐说明 (`modeling_gemma4.py` -> MetaX InfiniLM C++)
 
-本文档记录 `model_type = gemma4` 在 InfiniLM 中的配置驱动（Config-Driven）C++ 实现与 HuggingFace `transformers/models/gemma4/modeling_gemma4.py` 的逐模块/逐算子对齐关系。所有运行时关键计算均通过 InfiniCore / InfiniOps 在 **沐曦 C550**（及 C500 `metax`）GPU 上原生执行，无算子级 CPU fallback。
+本文档记录 `model_type = gemma4` 在 InfiniLM 中的配置驱动（Config-Driven）C++ 实现与 HuggingFace `transformers/models/gemma4/modeling_gemma4.py` 的逐模块/逐算子对齐关系。模型张量算子通过 InfiniCore / InfiniOps 提交到 MetaX。26B-A4B 可通过带 `RoutedExperts` 的 MetaX 构建在设备端完成专家分发，构建方式见 [统一评测说明](../scripts/gemma4_eval/README.md#c550-routed-experts-for-26b-a4b)。
 
 ---
 
@@ -34,8 +34,8 @@
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextRotaryEmbedding` / `apply_rotary_pos_emb` | `gemma4_attention.cpp` (`Gemma4RotaryCache::apply_inplace`) | `x [B, S, n_heads, D]`, `positions_2d [B, S]` | 就地旋转 `[B, S, n_heads, D]` (`cfg.dtype`) | `RotaryEmbedding`。<br>`sliding_attention` 使用全维度 `default` RoPE (`theta=1e4`)；`full_attention` 使用 `proportional` p-RoPE（仅前 `partial_rotary_factor=0.25` 角度旋转，其余角度 `inv_freq=0` 对应 `cos=1, sin=0`），语义与 HF 完全一致。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextAttention` (sliding / full / KV sharing / `k_eq_v`) | `gemma4_attention.cpp` (`Gemma4Attention::forward`) | `position_ids [1, S]`, `hidden_states [1, S, H]`, `vision_spans` | `[1, S, H]` (`cfg.dtype`) | `Gemm`, `RmsNorm`, `RotaryEmbedding`, `Copy`, `Tril`/`Triu`/`Fill`, `Softmax`。<br>非共享且非 `k_eq_v` 层融合 `qkv_proj_` 一次投影；`scaling=1.0`（Q/K 经 RMSNorm）；`is_kv_shared` 层复用最近同类型非共享层的 `kv_cache_vec`；当前要求 `STATIC_ATTN` 与 `batch_size == 1`。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextMLP` (`gelu_pytorch_tanh`) | `gemma4_text.cpp` (`Gemma4MLP::forward`) | `hidden_states [B, S, H]` | `[B, S, H]` (`cfg.dtype`) | `Gemm`, `Gelu("tanh")`, `Mul`。融合 `gate_up_proj_` 单次投影，`use_double_wide_mlp && is_kv_shared` 时自动将中间维度翻倍；支持 `TP>=1` 列/行切分。 |
-| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextRouter` (`enable_moe_block`) | `gemma4_moe.cpp` (`Gemma4TextRouter::forward`) | `hidden_states_2d [N, H]` | `topk_weights [N*K] (fp32)`, `topk_indices [N*K] (int32)` | `RmsNorm` (unscaled) -> `Mul` (`scale * H^-0.5`) -> `Gemm` (`proj`) -> `TopkSoftmax` (renormalize=true) -> `Embedding` + `Mul` (GPU 侧施加 `per_expert_scale`)。仅将路由索引/权重回传用于稀疏分桶，无 CPU 算子计算。 |
-| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextExperts` (`128 experts, top-8`) | `gemma4_moe.cpp` (`Gemma4TextExperts::forward`) | `hidden_states_2d [N, H]`, `routing` | `[N, H]` (`cfg.dtype`) | `Embedding`, `Gemm`, `Gelu("tanh")`, `Mul`, `Add`。`N=1` Decode 走零 gather/unpermute 快速路径，按 `e` 切片 3D `gate_up_proj`/`down_proj` 执行加权累加；`N>1` Prefill 在 GPU 上聚簇计算并还原规约（当前 MoE 文本主干要求 `tp_size == 1`）。 |
+| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextRouter` (`enable_moe_block`) | `gemma4_moe.cpp` (`Gemma4TextRouter::forward`) | `hidden_states_2d [N, H]` | `topk_weights [N*K] (fp32)`, `topk_indices [N*K] (int32)` | `RmsNorm` (unscaled) -> `Mul` (`scale * H^-0.5`) -> `Gemm` (`proj`) -> `TopkSoftmax` (renormalize=true) -> `Embedding` + `Mul` (GPU 侧施加 `per_expert_scale`)。MetaX BF16 设备分发构建直接传递设备侧专家编号和权重。 |
+| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextExperts` (`128 experts, top-8`) | `gemma4_moe.cpp` (`Gemma4TextExperts::forward`) | `hidden_states_2d [N, H]`, `routing` | `[N, H]` (`cfg.dtype`) | `RoutedExperts` 在设备端选择专家权重，保留 `Gelu(tanh) × up`。预填充在设备端分桶，解码直接按专家编号构造权重指针。最终沿 Top-K 顺序以 FP32 加权累加并转回 BF16。未应用 InfiniOps 补丁的构建沿用原路径。 |
 
 ### 2.2 视觉编码器（Vision Encoder & Projection）
 
@@ -66,6 +66,9 @@
 ---
 
 ## 4. 零 CPU Fallback 验证方法
+
+在编译锁定版本的 InfiniOps 时，通过 `-DINFINI_OPS_OPS=/绝对路径/InfiniLM/docs/ops_metax_gemma4.json` 选择 [Gemma 4 MetaX 配置](ops_metax_gemma4.json)。
+ `Convolution`、`LayerNorm`、`ReLU`、`SiLU`，以及 MoE 路由所需的 `TopkSoftmax` 均启用实现 0。运行测试时须加载此次构建的 `libinfiniops.so`。
 
 通过 `INFINI_OPS_TRACE_CALLS=1` 运行文本、图文、音文及 MoE 单元测试，断言全部算子 `device_type` 集合严格等于 `{"metax"}`：
 
