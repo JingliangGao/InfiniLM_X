@@ -172,6 +172,7 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
             "--hf-device-map",
             "balanced",
             "--require-clean-trace",
+            "--require-benchmark-lengths",
             "--require-token-match",
         ],
     )
@@ -187,6 +188,8 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     assert benchmark.main() == 1
     assert list(calls) == ["performance", "trace", "capture", "reference", "compare"]
     assert calls["capture"][calls["capture"].index("--tp") + 1] == "2"
+    assert "--require-benchmark-lengths" in calls["performance"]
+    assert "--require-benchmark-lengths" not in calls["trace"]
     assert "--require-clean-trace" in calls["trace"]
     assert "--require-token-match" in calls["compare"]
     assert str(result_dir / "capture") in calls["compare"]
@@ -195,3 +198,59 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     outcomes = json.loads((result_dir / "suite.json").read_text(encoding="utf-8"))
     assert outcomes["exit_codes"]["trace"] == 1
     assert outcomes["exit_codes"]["compare"] == 0
+
+
+@pytest.mark.parametrize(
+    "lengths, expected", [([1871, 2048], False), ([2048, 2048], True)]
+)
+def test_text_length_checks_every_measured_run(benchmark, lengths, expected):
+    from workloads import Case
+
+    counts = iter(lengths)
+    config = dict(
+        batch_size=1,
+        temperature=0,
+        top_k=1,
+        ignore_eos=True,
+        output_tokens=128,
+        warmup_runs=0,
+        measured_runs=2,
+    )
+    workloads = SimpleNamespace(
+        config={"text": config},
+        performance_case=lambda *_: Case("text-fixed", "text", "test"),
+    )
+    runner = SimpleNamespace(
+        tokenizer=None,
+        run=lambda *args, **kwargs: dict(
+            input_ids=[1] * next(counts),
+            token_ids=[2] * 128,
+            metrics={"input_tokens": 1},
+        ),
+    )
+    report = benchmark.performance(runner, workloads, ["text"])[0]
+    assert report["competition_length_match"] is expected
+
+
+def test_strict_compare_rejects_prompt_mismatch(benchmark, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "compare",
+            "--capture-dir",
+            str(tmp_path),
+            "--reference-dir",
+            str(tmp_path),
+            "--output",
+            str(tmp_path),
+            "--require-token-match",
+        ],
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "compare_cases",
+        lambda *_: dict(prompt_id_matches=0, sequence_matches=1, cases=[{}]),
+    )
+    assert benchmark.main() == 1

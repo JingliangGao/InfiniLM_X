@@ -76,7 +76,12 @@ Set `--cache-len`, `--pre-transpose` and `--weight-load-mode` to match the
 experiment. The script reads the official warmup, repeat, prompt length and
 output token settings. Text uses the official
 repeated fox sentence. The report also saves the actual token count after
-the chat template. The official HTTP evaluator remains the source for scores
+the chat template. Use `--require-benchmark-lengths` with `suite` or
+`performance` to fail after saving reports if any measured text input differs
+from 2048 tokens or an output length differs from 128. The
+`competition_length_match` column checks lengths only. Keep the official
+processor and input unchanged. Use end-to-end generated tokens/s for scoring
+and decode tokens/s for diagnosis. The official HTTP evaluator remains the source for scores
 that include server and network overhead.
 
 `performance.csv` contains medians by modality. `performance.json` includes
@@ -132,4 +137,5 @@ divergent prediction is included in the logits comparison. Later predictions
 reflect different contexts, so those rows show token IDs and the context flag.
 Model metadata is hashed and checkpoint shards are identified by file name and
 size. Use the same checkpoint copy for strict numerical experiments.
+Strict token matching requires identical prompt IDs and generated sequences.
 The official text substring result is also recorded separately.
