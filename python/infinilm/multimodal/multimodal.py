@@ -16,7 +16,7 @@ def _resample_16k_mono(audio_np, orig_sr: int):
 
     arr = np.asarray(audio_np, dtype=np.float32)
     if arr.ndim == 2:
-        # Handle both (channels, samples) and (samples, channels)
+        # Handle both channel-first and sample-first layouts.
         if arr.shape[0] <= 8 and arr.shape[1] > 8:
             arr = arr.mean(axis=0)
         else:
@@ -102,6 +102,15 @@ def _decode_audio_from_path(path: str):
     raise RuntimeError(f"Failed to decode audio from path: {path}")
 
 
+def _decode_audio_bytes(data: bytes, suffix: str):
+    """Close the temporary file before decoding and clean up on failure."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "audio" + suffix)
+        with open(path, "wb") as stream:
+            stream.write(data)
+        return _decode_audio_from_path(path)
+
+
 def _load_audio(audio_url):
     if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
         try:
@@ -117,14 +126,7 @@ def _load_audio(audio_url):
         suffix = (
             f".{subtype}" if subtype in ("wav", "mp3", "flac", "ogg", "m4a") else ".wav"
         )
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-            tmp.write(audio_data)
-            tmp_path = tmp.name
-        try:
-            return _decode_audio_from_path(tmp_path), audio_id
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        return _decode_audio_bytes(audio_data, suffix), audio_id
 
     if isinstance(audio_url, str) and audio_url.startswith("file://"):
         path = audio_url[len("file://") :]
@@ -134,14 +136,7 @@ def _load_audio(audio_url):
         audio_id = audio_url
         with urllib.request.urlopen(audio_url, timeout=30) as resp:
             data = resp.read()
-        with tempfile.NamedTemporaryFile(suffix=".audio", delete=False) as tmp:
-            tmp.write(data)
-            tmp_path = tmp.name
-        try:
-            return _decode_audio_from_path(tmp_path), audio_id
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        return _decode_audio_bytes(data, ".audio"), audio_id
 
     return _decode_audio_from_path(audio_url), audio_url
 
@@ -181,7 +176,9 @@ def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
     return False
 
 
-def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
+def resolve_multimodal_inputs(
+    messages: Union[List[dict], dict], *, supports_audio: bool = False
+):
     """Get images, videos, audios from the messages."""
     if isinstance(messages, dict):
         messages = [messages]
@@ -215,6 +212,10 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
             elif item.get("type") == "audio_url":
+                if not supports_audio:
+                    raise NotImplementedError(
+                        "This processor does not support audio input."
+                    )
                 audio, audio_id = _load_audio(item["audio_url"]["url"])
                 audios.append(audio)
                 audio_urls.append(audio_id)

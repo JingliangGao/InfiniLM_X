@@ -83,6 +83,7 @@ def test_gemma4_e2b_config_and_processor():
     assert text_cfg["hidden_size_per_layer_input"] == 256
 
     proc = AutoInfinilmProcessor.from_pretrained(str(model_dir))
+    assert proc.supports_audio
     rendered = proc.apply_chat_template(
         [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
         add_generation_prompt=True,
