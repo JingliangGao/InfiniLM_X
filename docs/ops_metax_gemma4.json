@@ -10,7 +10,9 @@
     ]
   },
   "cast": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "cat": {
     "public_api_only": true
@@ -20,6 +22,11 @@
   },
   "chunk_gated_delta_rule": {
     "public_api_only": true
+  },
+  "clip": {
+    "implementations": [
+      0
+    ]
   },
   "convolution": {
     "implementations": [
@@ -135,6 +142,11 @@
       0
     ]
   },
+  "routed_experts": {
+    "implementations": [
+      0
+    ]
+  },
   "row_l2_normalize": {
     "public_api_only": true
   },
@@ -157,6 +169,11 @@
     ]
   },
   "softmax": {
+    "implementations": [
+      0
+    ]
+  },
+  "softplus": {
     "implementations": [
       0
     ]

@@ -12,12 +12,8 @@
 namespace infinilm::models::gemma4 {
 
 struct Gemma4RouterOutput {
-    size_t num_tokens{0};
-    size_t top_k{0};
     infinilm::runtime::Tensor device_scores;
     infinilm::runtime::Tensor device_ids;
-    std::vector<float> topk_weights;
-    std::vector<int32_t> topk_indices;
 };
 
 /// Gemma 4 top-k MoE router (`Gemma4TextRouter`), executing unscaled RMSNorm,
@@ -64,13 +60,10 @@ private:
     size_t num_experts_{0};
     size_t hidden_size_{0};
     size_t moe_intermediate_size_{0};
-    size_t top_k_experts_{0};
     infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
 
     infinilm::weights::Weight gate_up_proj_;
     infinilm::weights::Weight down_proj_;
-    infinilm::runtime::Tensor ones_k_;
-    infini::ops::GemmConfig gemm_config_{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
 };
 
 } // namespace infinilm::models::gemma4

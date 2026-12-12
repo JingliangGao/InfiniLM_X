@@ -162,9 +162,12 @@ finally:
         text=True,
         check=True,
     )
-    devs = {
-        json.loads(line[len("[INFINI_OPS_TRACE_CALLS] ") :])["device_type"]
+    records = [
+        json.loads(line[len("[INFINI_OPS_TRACE_CALLS] ") :])
         for line in proc.stderr.splitlines()
         if line.startswith("[INFINI_OPS_TRACE_CALLS] ")
-    }
+    ]
+    devs = {record["device_type"] for record in records}
     assert devs == {"metax"}, f"Unexpected execution devices for 26B-A4B MoE: {devs}"
+    names = {record["operator_name"] for record in records}
+    assert {"Cast", "RoutedExperts"} <= names

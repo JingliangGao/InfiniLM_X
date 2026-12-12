@@ -19,33 +19,41 @@ options once when launching the suite.
 
 ## C550 routed experts for 26B-A4B
 
-The device-routed BF16 build uses the InfiniOps patch under
-`patches/infiniops/routed-experts-metax.patch` on InfiniOps
-`c81cd47117ca87bc7675c18117bb43eb25301670`. The operator follows the
-unsharded routed-expert input contract in vLLM `fused_experts` and the
-Gemma 4 expert activation and output in Transformers `Gemma4TextExperts`.
-Apply it in a pinned InfiniOps source checkout. Use a separate install prefix
-and include `routed_experts` in the MetaX operator profile:
+Build the MetaX providers from the companion InfiniOps commit
+`378c32b61cd581585423630a334f5fc729b8c1ae` on top of the pinned
+`c81cd47117ca87bc7675c18117bb43eb25301670`. Until that commit is published
+and pinned through InfiniCore, a recursive InfiniLM checkout alone is
+insufficient. To reproduce from the local transfer bundle, set
+`OPS_BUNDLE` to the absolute path of `InfiniOps-metax-378c32b6.bundle`.
+Use a clean InfiniOps checkout containing the pinned base.
 
 ```bash
-ROOT=$(pwd)  # InfiniLM checkout
-git -C "$OPS_SRC" apply "$ROOT/patches/infiniops/routed-experts-metax.patch"
-python - "$ROOT/docs/ops_metax_gemma4.json" "$OPS_PROFILE" <<'PYTHON'
-import json
-import sys
-from pathlib import Path
-
-profile = json.loads(Path(sys.argv[1]).read_text())
-profile["routed_experts"] = {"implementations": [0]}
-Path(sys.argv[2]).write_text(json.dumps(profile, indent=2) + "\n")
-PYTHON
+ROOT=$(pwd)
+OPS_SRC="$ROOT/third_party/InfiniCore/submodules/InfiniOps"
+OPS_PROFILE="$ROOT/docs/ops_metax_gemma4.json"
+OPS_REV=378c32b61cd581585423630a334f5fc729b8c1ae
+git -C "$OPS_SRC" bundle verify "$OPS_BUNDLE" &&
+git -C "$OPS_SRC" fetch "$OPS_BUNDLE" refs/heads/feat/metax-gemma4-ops &&
+git -C "$OPS_SRC" switch --detach "$OPS_REV"
 ```
 
-Pass `-DINFINI_OPS_OPS="$OPS_PROFILE"` to the InfiniOps build and build
-InfiniLM with its installed headers and library. At runtime, use the same
-InfiniOps library. The unified trace should record `RoutedExperts` on
-MetaX. Builds against the pinned headers without the patch use the
-existing MoE path.
+With that revision checked out, configure InfiniOps with
+`-DWITH_METAX=ON -DINFINI_OPS_OPS="$OPS_PROFILE"`. Use the same clean
+install prefix for building and running InfiniLM. Check the generated
+`operator_call_instantiations.h` for both `Clip` overloads (optional
+double and optional Tensor). The profile enables native `Cast`, `Softplus`,
+`Clip` and `RoutedExperts` at slot 0. For operator tests, install the
+matching InfiniOps Python bindings and run from the InfiniOps checkout:
+
+```bash
+python -m pytest -q tests/test_cast.py tests/test_clip.py tests/test_softplus.py tests/test_routed_experts.py
+```
+
+Check the executed MetaX cases and skips. In InfiniLM, run the model tests
+and inspect the post-load and forward transfers. Audio projections require
+device clipping and the audio scale requires device FP32 Softplus. MoE
+requires BF16 MetaX device dispatch. Missing providers must fail explicitly.
+Verify that the MoE trace contains `RoutedExperts` in prefill and decode.
 
 ```bash
 python scripts/gemma4_eval/run.py suite --eval-root /data/eval_gemma4 \
