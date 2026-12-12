@@ -19,22 +19,19 @@ options once when launching the suite.
 
 ## C550 routed experts for 26B-A4B
 
-Build the MetaX providers from the companion InfiniOps commit
-`378c32b61cd581585423630a334f5fc729b8c1ae` on top of the pinned
-`c81cd47117ca87bc7675c18117bb43eb25301670`. Until that commit is published
-and pinned through InfiniCore, a recursive InfiniLM checkout alone is
-insufficient. To reproduce from the local transfer bundle, set
-`OPS_BUNDLE` to the absolute path of `InfiniOps-metax-378c32b6.bundle`.
-Use a clean InfiniOps checkout containing the pinned base.
+The team [InfiniCore fork](https://github.com/for67904-cmd/InfiniCore/commit/4576e99bc5c6738fcc6989a29ccb1b89c81c6d6c)
+pins the [InfiniOps providers](https://github.com/for67904-cmd/InfiniOps/commit/378c32b61cd581585423630a334f5fc729b8c1ae).
+From a clean InfiniLM checkout, synchronize existing submodule URLs before
+updating. This also picks up the nested remote when upgrading an older checkout.
 
 ```bash
-ROOT=$(pwd)
-OPS_SRC="$ROOT/third_party/InfiniCore/submodules/InfiniOps"
-OPS_PROFILE="$ROOT/docs/ops_metax_gemma4.json"
-OPS_REV=378c32b61cd581585423630a334f5fc729b8c1ae
-git -C "$OPS_SRC" bundle verify "$OPS_BUNDLE" &&
-git -C "$OPS_SRC" fetch "$OPS_BUNDLE" refs/heads/feat/metax-gemma4-ops &&
-git -C "$OPS_SRC" switch --detach "$OPS_REV"
+git submodule sync -- third_party/InfiniCore
+git submodule update --init third_party/InfiniCore
+git submodule sync --recursive
+git submodule update --init --recursive
+OPS_SRC="$PWD/third_party/InfiniCore/submodules/InfiniOps"
+OPS_PROFILE="$PWD/docs/ops_metax_gemma4.json"
+git -C "$OPS_SRC" rev-parse HEAD
 ```
 
 With that revision checked out, configure InfiniOps with
