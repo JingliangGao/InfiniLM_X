@@ -19,8 +19,8 @@ options once when launching the suite.
 
 ## C550 routed experts for 26B-A4B
 
-The team [InfiniCore fork](https://github.com/for67904-cmd/InfiniCore/commit/4576e99bc5c6738fcc6989a29ccb1b89c81c6d6c)
-pins the [InfiniOps providers](https://github.com/for67904-cmd/InfiniOps/commit/378c32b61cd581585423630a334f5fc729b8c1ae).
+The team [InfiniCore fork](https://github.com/for67904-cmd/InfiniCore/commit/489d900058668f7b94e983e5bf548fe6b4329f2f)
+pins the [InfiniOps providers](https://github.com/for67904-cmd/InfiniOps/commit/9b1a4a7f5f59e78d5aa0aa32d4e347dd9cf67fa9).
 From a clean InfiniLM checkout, synchronize existing submodule URLs before
 updating. This also picks up the nested remote when upgrading an older checkout.
 
@@ -57,6 +57,13 @@ python scripts/gemma4_eval/run.py suite --eval-root /data/eval_gemma4 \
     --model /data/models/gemma-4-26B-A4B-it --device metax --tp 1 \
     --trace-tokens 8 --compare-tokens 8 --output results/26b-routed
 ```
+
+For a dispatch A/B test, compare InfiniLM `d1e4b00` (InfiniOps `378c32b`)
+with this revision. Rebuild each pinned stack in a separate prefix. Run
+`tests/test_routed_experts.py` from the updated operator checkout with MetaX
+bindings, including 16, 17 and 2048 tokens. The chat suite at batch one
+exercises long prefill and single-token decode only. Compare TTFT, end-to-end
+throughput, decode throughput and token parity at equal actual lengths.
 
 ## Performance and trace
 
