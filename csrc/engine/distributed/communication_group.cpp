@@ -1,5 +1,6 @@
 #include "communication_group.hpp"
 #include "execution/graph/graph.hpp"
+#include "runtime/benchmark_trace.hpp"
 #include "runtime/runtime.hpp"
 #include "tcp_rendezvous.hpp"
 #include <infini/rt/device_guard.h>
@@ -308,6 +309,7 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
                      [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllReduce(src, dst, count, dtype, op, communicator, stream);
                      });
+    infinilm::runtime::benchmark_trace::record("allreduce", runtime.device(), input->nbytes());
     INFINILM_TRACE_OP(AllReduce, output);
 }
 
@@ -325,6 +327,7 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });
+    infinilm::runtime::benchmark_trace::record("allgather", runtime.device(), input->nbytes());
     INFINILM_TRACE_OP(AllGather, output);
 }
 
@@ -343,6 +346,7 @@ void reduce_scatter_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Ten
                      [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
                          return infinicclReduceScatter(src, dst, count, dtype, op, communicator, stream);
                      });
+    infinilm::runtime::benchmark_trace::record("reduce_scatter", runtime.device(), input->nbytes());
     INFINILM_TRACE_OP(ReduceScatter, output);
 }
 

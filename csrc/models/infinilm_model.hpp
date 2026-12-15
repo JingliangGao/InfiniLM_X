@@ -95,6 +95,7 @@ public:
     // ordinary ForwardContext KV caches. Recurrent/vision/MLA models must
     // provide their own write-set contract before graph preparation is enabled.
     virtual bool supports_kv_only_prepare() const { return false; }
+    virtual bool needs_static_prefill_metadata() const { return supports_kv_only_prepare(); }
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     // Validation consumes worker-owned values; no implicit rank/config snapshot.

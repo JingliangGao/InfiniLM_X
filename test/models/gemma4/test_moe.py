@@ -1,0 +1,170 @@
+"""MoE configuration, checkpoint remap, and 26B-A4B inference tests for Gemma 4."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from infinilm.llm.llm import LLM, SamplingParams
+from infinilm.modeling_utils import _remap_gemma4
+
+DEFAULT_26B_DIR = "/data/models/gemma-4-26B-A4B-it"
+DEFAULT_MANIFEST = "/data/eval_gemma4/assets/media_manifest.json"
+
+
+def _model_dir() -> Path:
+    return Path(os.environ.get("GEMMA4_26B_MODEL_DIR", DEFAULT_26B_DIR))
+
+
+def test_gemma4_moe_checkpoint_remap():
+    import torch
+
+    sample = {
+        "model.language_model.embed_tokens.weight": torch.zeros((4, 8)),
+        "model.language_model.layers.0.router.proj.weight": torch.zeros((128, 8)),
+        "model.language_model.layers.0.router.scale": torch.ones((8,)),
+        "model.language_model.layers.0.router.per_expert_scale": torch.ones((128,)),
+        "model.language_model.layers.0.experts.gate_up_proj": torch.zeros((128, 16, 8)),
+        "model.language_model.layers.0.experts.down_proj": torch.zeros((128, 8, 8)),
+        "model.vision_tower.patch_embedder.input_proj.weight": torch.zeros((8, 8)),
+        "model.audio_tower.output_proj.weight": torch.zeros((8, 8)),
+    }
+    cfg = {
+        "model_type": "gemma4",
+        "tie_word_embeddings": True,
+        "text_config": {
+            "num_hidden_layers": 30,
+            "num_kv_shared_layers": 0,
+            "enable_moe_block": True,
+            "num_experts": 128,
+            "top_k_experts": 8,
+            "moe_intermediate_size": 704,
+            "hidden_size_per_layer_input": 0,
+        },
+        "vision_config": {"hidden_size": 1152},
+    }
+    remapped = _remap_gemma4(sample, cfg, defer_tie=False)
+    for key in (
+        "model.language_model.layers.0.router.proj.weight",
+        "model.language_model.layers.0.router.scale",
+        "model.language_model.layers.0.router.per_expert_scale",
+        "model.language_model.layers.0.experts.gate_up_proj",
+        "model.language_model.layers.0.experts.down_proj",
+        "model.vision_tower.patch_embedder.input_proj.weight",
+        "lm_head.weight",
+    ):
+        assert key in remapped, f"Missing expected MoE key after remap: {key}"
+    assert "model.audio_tower.output_proj.weight" not in remapped
+
+
+def test_gemma4_26b_moe_config_contract():
+    model_dir = _model_dir()
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.exists():
+        pytest.skip(f"Gemma 4 26B-A4B config not found at {cfg_path}")
+
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["model_type"] == "gemma4"
+    assert not cfg.get("audio_config")
+    assert cfg.get("vision_config")
+    text_cfg = cfg["text_config"]
+    assert text_cfg["enable_moe_block"] is True
+    assert text_cfg["num_experts"] == 128
+    assert text_cfg["top_k_experts"] == 8
+    assert text_cfg["moe_intermediate_size"] > 0
+    assert text_cfg.get("hidden_size_per_layer_input", 0) == 0
+
+
+def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback():
+    model_dir = _model_dir()
+    manifest_path = Path(os.environ.get("GEMMA4_MEDIA_MANIFEST", DEFAULT_MANIFEST))
+    if (
+        not (model_dir / "model.safetensors.index.json").exists()
+        or not (model_dir / "model-00001-of-00002.safetensors").exists()
+    ):
+        pytest.skip(f"Gemma 4 26B-A4B weights not found at {model_dir}")
+
+    llm = LLM(
+        model_path=str(model_dir),
+        device="metax",
+        cache_type="static",
+        max_batch_size=1,
+        max_cache_len=4096,
+        max_tokens=64,
+        temperature=0.0,
+        top_k=1,
+    )
+    try:
+        out_text = llm.chat(
+            messages=[
+                [
+                    {
+                        "role": "user",
+                        "content": "What is the capital of France? Answer in one word.",
+                    }
+                ]
+            ],
+            sampling_params=SamplingParams(max_tokens=16, temperature=0.0, top_k=1),
+            use_tqdm=False,
+        )
+        ans = out_text[0].outputs[0].text.strip()
+        assert ans == "Paris", f"Expected exact 'Paris', got {ans!r}"
+
+        if manifest_path.exists():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            img_item = manifest["images"][0]
+            img_file = str((manifest_path.parent.parent / img_item["path"]).resolve())
+            out_vis = llm.chat(
+                messages=[
+                    [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": img_file}},
+                                {
+                                    "type": "text",
+                                    "text": "What creature is shown in this image? Answer briefly.",
+                                },
+                            ],
+                        }
+                    ]
+                ],
+                sampling_params=SamplingParams(max_tokens=48, temperature=0.0, top_k=1),
+                use_tqdm=False,
+            )
+            vis_ans = out_vis[0].outputs[0].text.strip()
+            assert "pikachu" in vis_ans.lower(), (
+                f"Unexpected 26B-A4B vision output: {vis_ans!r}"
+            )
+    finally:
+        llm.close()
+
+    # Subprocess check guaranteeing zero operator-level CPU fallback on MetaX.
+    env = os.environ.copy()
+    env["INFINI_OPS_TRACE_CALLS"] = "1"
+    probe = f"""
+import json
+from collections import Counter
+from infinilm.llm.llm import LLM, SamplingParams
+llm = LLM(model_path={str(model_dir)!r}, device="metax", cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
+try:
+    out = llm.chat(messages=[[{{"role": "user", "content": "1 + 1 ="}}]], sampling_params=SamplingParams(max_tokens=4, temperature=0.0, top_k=1), use_tqdm=False)
+    print("PROBE_TEXT:", repr(out[0].outputs[0].text.strip()))
+finally:
+    llm.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    devs = {
+        json.loads(line[len("[INFINI_OPS_TRACE_CALLS] ") :])["device_type"]
+        for line in proc.stderr.splitlines()
+        if line.startswith("[INFINI_OPS_TRACE_CALLS] ")
+    }
+    assert devs == {"metax"}, f"Unexpected execution devices for 26B-A4B MoE: {devs}"

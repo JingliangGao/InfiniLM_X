@@ -1,100 +1,99 @@
 #pragma once
 
+#include "../../backends/attention_backends.hpp"
+#include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
-#include "../../layers/attention/attention.hpp"
-#include "../../layers/common_modules.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
+#include "gemma4_config.hpp"
 #include <memory>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace infinilm::models::gemma4 {
 
-// Per-layer geometry of the Gemma4 text tower. `full_attention` layers use the
-// wider 512-dim heads and the "proportional" rotary table; all other layers use
-// 256-dim heads with standard RoPE.
-struct Gemma4LayerGeometry {
-    bool full_attention{false};
-    size_t head_dim{0};
-    size_t kv_heads{1};
-    size_t intermediate_size{0};
-    bool kv_shared{false};
-    size_t kv_source{0};
-};
-
-// Rotary table shared by every layer of one type.
-//
-// Gemma4 uses two schemes:
-//  * sliding layers: standard RoPE, theta=1e4, all 256 dims rotated;
-//  * full layers: "proportional" RoPE, theta=1e6, where only the first quarter
-//    of the inverse frequencies is nonzero and the rest are exact zeros (so the
-//    trailing dimensions are rotated by an identity angle).
-// Both are stored as a [max_seq, head_dim] table laid out as
-// [cos(head_dim/2) | sin(head_dim/2)] and applied with NEOX half-split pairing
-// (i, i + head_dim/2). That is exactly what the reference implementation does
-// with `rotate_half` over a doubled frequency vector.
 class Gemma4RotaryCache {
 public:
-    Gemma4RotaryCache(infinilm::runtime::Runtime &runtime, size_t head_dim, size_t rotated_pairs,
-                      double theta, size_t max_seq_len, const infinilm::runtime::DataType &dtype);
+    Gemma4RotaryCache(infinilm::runtime::Runtime &runtime,
+                      size_t head_dim,
+                      size_t max_seq_len,
+                      double theta,
+                      const std::string &rope_type,
+                      double partial_rotary_factor,
+                      double factor,
+                      infinilm::runtime::DataType dtype);
+
+    void apply_inplace(infinilm::runtime::Runtime &runtime,
+                       infinilm::runtime::Tensor &x,
+                       const infinilm::runtime::Tensor &positions_2d) const;
 
     size_t head_dim() const { return head_dim_; }
 
-    // `x` is [batch, seq, heads * head_dim]; `positions` is [batch, seq] or [seq].
-    infinilm::runtime::Tensor apply(infinilm::runtime::Runtime &runtime,
-                                    const infinilm::runtime::Tensor &x,
-                                    const infinilm::runtime::Tensor &positions) const;
-
 private:
-    void upload(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &destination,
-                std::vector<float> &values, const infinilm::runtime::Device &cpu_device,
-                const infinilm::runtime::DataType &dtype, size_t rows, size_t cols);
-
-    size_t head_dim_;
-    infinilm::runtime::Device device_;
+    size_t head_dim_{0};
+    size_t max_seq_len_{0};
+    infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
     infinilm::runtime::Tensor cos_sin_cache_;
-    infinilm::runtime::Tensor sin_cache_;
-    infinilm::runtime::Tensor cos_cache_;
+    std::decay_t<decltype(infini::ops::RotaryEmbedding::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rope_config_;
 };
 
-// q/k RMSNorm -> RoPE -> cached attention -> o_proj.
 class Gemma4Attention : public infinilm::weights::ModelWeights {
 public:
-    struct Result {
-        infinilm::runtime::Tensor output;
-        infinilm::runtime::Tensor key;
-        infinilm::runtime::Tensor value;
-    };
-
     Gemma4Attention(infinilm::runtime::Runtime &runtime,
-                    const std::shared_ptr<infinilm::config::ModelConfig> &config, size_t layer_idx,
-                    const engine::distributed::RankInfo &rank_info,
-                    backends::AttentionBackend attention_backend,
-                    std::shared_ptr<Gemma4RotaryCache> rope,
-                    const Gemma4LayerGeometry &geometry);
+                    const Gemma4TextConfigData &cfg,
+                    size_t layer_idx,
+                    const infinilm::engine::distributed::RankInfo &rank_info,
+                    infinilm::backends::AttentionBackend attention_backend);
 
-    // `shared` carries the source layer's post-RoPE K/V for KV-sharing layers.
-    Result forward(const infinilm::runtime::Tensor &positions,
-                   const infinilm::runtime::Tensor &hidden_states,
-                   infinilm::global_state::ForwardContext &forward_context,
-                   const Result *shared) const;
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (qkv_proj_) {
+            result.push_back(qkv_proj_);
+        }
+        return result;
+    }
+
+    infinilm::runtime::Tensor forward(
+        const infinilm::runtime::Tensor &position_ids,
+        const infinilm::runtime::Tensor &hidden_states,
+        const Gemma4RotaryCache &rope_cache,
+        infinilm::global_state::ForwardContext &forward_context,
+        const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
+
+    size_t layer_idx() const { return layer_idx_; }
+    size_t head_dim() const { return head_dim_; }
+    size_t num_kv_heads() const { return num_kv_heads_; }
+    bool is_kv_shared() const { return is_kv_shared_; }
 
 private:
-    size_t layer_idx_;
-    Gemma4LayerGeometry geometry_;
-    std::shared_ptr<Gemma4RotaryCache> rope_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> q_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> k_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> v_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> o_proj_;
+    size_t layer_idx_{0};
+    size_t kv_source_layer_idx_{0};
+    size_t hidden_size_{0};
+    size_t head_dim_{0};
+    size_t num_heads_{0};
+    size_t num_kv_heads_{0};
+    size_t sliding_window_{0};
+    double rms_norm_eps_{1e-6};
+    bool is_sliding_{false};
+    bool is_kv_shared_{false};
+    bool use_k_eq_v_{false};
+    infinilm::backends::AttentionBackend attention_backend_;
+
+    std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
+    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
+    std::shared_ptr<infinilm::nn::BaseLinear> k_proj_;
+    std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> k_norm_;
     infinilm::runtime::Tensor v_norm_ones_;
-    std::shared_ptr<infinilm::layers::attention::AttentionLayer> attn_;
-    infinilm::weights::Weight kv_cache_k_scale_;
-    infinilm::weights::Weight kv_cache_v_scale_;
-    size_t num_heads_{0};
-    double rms_norm_eps_{1e-6};
+    infini::ops::GemmConfig gemm_config_{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
+    std::decay_t<decltype(infini::ops::RmsNorm::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rmsnorm_config_;
+    std::decay_t<decltype(infini::ops::Copy::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> copy_config_;
+    std::decay_t<decltype(infini::ops::Softmax::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> softmax_config_;
 };
 
 } // namespace infinilm::models::gemma4

@@ -1,37 +1,72 @@
 #pragma once
 
-#include "../../layers/common_modules.hpp"
+#include "../../backends/attention_backends.hpp"
+#include "../../engine/distributed/communication_group.hpp"
+#include "../../layers/linear/linear.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
+#include "../infinilm_model.hpp"
+#include "gemma4_audio.hpp"
+#include "gemma4_config.hpp"
 #include "gemma4_text.hpp"
+#include "gemma4_vision.hpp"
 #include <memory>
 
 namespace infinilm::models::gemma4 {
 
-// Gemma4 text tower (the language model of Gemma4ForConditionalGeneration).
-//
-// Supported subset: text-only, tp=1, pp=1, MoE block disabled. The vision and
-// audio towers are not implemented; their checkpoint keys are simply unused.
-class Gemma4ForConditionalGeneration : public InfinilmModel {
+class Gemma4Model : public infinilm::weights::ModelWeights {
+public:
+    Gemma4Model(infinilm::runtime::Runtime &runtime,
+                const Gemma4TextConfigData &cfg,
+                const Gemma4VisionConfigData &vcfg,
+                const Gemma4AudioConfigData &acfg,
+                const infinilm::engine::distributed::RankInfo &rank,
+                infinilm::backends::AttentionBackend attention_backend);
+
+    infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
+                                      infinilm::global_state::ForwardContext &forward_context) const;
+
+    infinilm::runtime::Tensor embed_tokens_weight() const { return language_model_->embed_tokens_weight(); }
+
+private:
+    Gemma4TextConfigData cfg_;
+    Gemma4VisionConfigData vcfg_;
+    Gemma4AudioConfigData acfg_;
+    std::shared_ptr<Gemma4TextModel> language_model_;
+    std::shared_ptr<Gemma4VisionModel> vision_tower_;
+    std::shared_ptr<Gemma4MultimodalEmbedder> embed_vision_;
+    std::shared_ptr<Gemma4AudioModel> audio_tower_;
+    std::shared_ptr<Gemma4MultimodalEmbedder> embed_audio_;
+};
+
+class Gemma4ForConditionalGeneration : public infinilm::InfinilmModel {
 public:
     Gemma4ForConditionalGeneration(infinilm::runtime::Runtime &runtime,
                                    std::shared_ptr<infinilm::config::ModelConfig> model_config,
-                                   const engine::distributed::RankInfo &rank_info,
-                                   backends::AttentionBackend attention_backend,
-                                   const layers::moe::EPConfig &ep_config);
+                                   const infinilm::engine::distributed::RankInfo &rank,
+                                   infinilm::backends::AttentionBackend attention_backend,
+                                   const infinilm::layers::moe::EPConfig &ep);
+
+    bool needs_static_prefill_metadata() const override { return true; }
 
     Output forward(const Input &input,
-                   global_state::ForwardContext &forward_context) const override;
+                   infinilm::global_state::ForwardContext &forward_context) const override;
 
-    // Gemma4 mixes 256-dim sliding layers with 512-dim full layers, so the
-    // default uniform-shape cache allocation cannot be used. Layers that share
-    // KV reuse the source layer's cache storage.
-    void reset_cache(const cache::CacheConfig *cache_config,
-                     global_state::ForwardContext &forward_context,
-                     backends::AttentionBackend attention_backend,
-                     const engine::distributed::RankInfo &rank_info) override;
+    void reset_cache(const infinilm::cache::CacheConfig *cache_config,
+                     infinilm::global_state::ForwardContext &forward_context,
+                     infinilm::backends::AttentionBackend attention_backend,
+                     const infinilm::engine::distributed::RankInfo &rank) override;
 
 private:
+    Gemma4TextConfigData cfg_;
+    Gemma4VisionConfigData vcfg_;
+    Gemma4AudioConfigData acfg_;
+    int tp_rank_{0};
+    int tp_size_{1};
+    infinicclComm_t tp_comm_{nullptr};
     std::shared_ptr<Gemma4Model> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    infinilm::runtime::Tensor neg_softcap_;
+    infinilm::runtime::Tensor last_token_shift_;
 };
 
 } // namespace infinilm::models::gemma4
