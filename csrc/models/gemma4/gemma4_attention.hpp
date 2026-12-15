@@ -8,6 +8,7 @@
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "gemma4_config.hpp"
+#include "gemma4_workspace.hpp"
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -32,6 +33,8 @@ public:
                        const infinilm::runtime::Tensor &positions_2d) const;
 
     size_t head_dim() const { return head_dim_; }
+
+    const infinilm::runtime::Tensor &cos_sin_cache() const { return cos_sin_cache_; }
 
 private:
     size_t head_dim_{0};
@@ -94,6 +97,13 @@ private:
     std::decay_t<decltype(infini::ops::RmsNorm::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rmsnorm_config_;
     std::decay_t<decltype(infini::ops::Copy::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> copy_config_;
     std::decay_t<decltype(infini::ops::Softmax::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> softmax_config_;
+
+    // Decode-phase reusable scratch tensors (per layer, persistent across steps).
+    mutable DecodeScratchBuffer qkv_buf_;
+    mutable DecodeScratchBuffer q_out_buf_;
+    mutable DecodeScratchBuffer attn_weight_buf_;
+    mutable DecodeScratchBuffer attn_out_buf_;
+    mutable DecodeScratchBuffer o_proj_buf_;
 };
 
 } // namespace infinilm::models::gemma4

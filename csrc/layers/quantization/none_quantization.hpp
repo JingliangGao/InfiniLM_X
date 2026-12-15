@@ -35,6 +35,20 @@ public:
         bool has_bias,
         float alpha = 1.0f) const override;
 
+    // Writes the projection directly into `output` (returning it) for dense
+    // layouts; returns an empty Tensor when the layout needs a fresh buffer.
+    infinilm::runtime::Tensor forward_into(
+        infinilm::runtime::Runtime &runtime,
+        const ParamsMap &params,
+        const infinilm::runtime::Tensor &input,
+        bool has_bias,
+        float alpha,
+        infinilm::runtime::Tensor output) const;
+
+    // Local output feature count for dense projections (nullopt when packed
+    // layout needs a fresh output allocation).
+    std::optional<size_t> local_output_features(const ParamsMap &params) const;
+
     std::vector<SplitParam> split_params(
         const std::unordered_map<std::string, infinilm::weights::Weight> &params,
         const std::vector<SplitInfo> &splits,

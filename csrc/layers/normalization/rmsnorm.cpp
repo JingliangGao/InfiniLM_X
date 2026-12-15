@@ -38,47 +38,103 @@ RMSNorm::RMSNorm(Runtime &runtime, size_t normalized_shape, double eps, const Da
 }
 
 Tensor RMSNorm::forward(Runtime &runtime, const Tensor &x) const {
-    const Tensor weight = weight_.tensor();
-    const float epsilon = static_cast<float>(eps_);
-    auto y = Tensor::empty(runtime, x->shape(), x->dtype());
-    infinilm::execution::submit<infini::ops::RmsNorm>(runtime,
-                                                      infini::ops::RmsNorm::DefaultConfig(runtime.device().type()), x, weight, epsilon, y);
-    INFINILM_TRACE_OP(RMSNorm, y);
-    return y;
+    Tensor out;
+    return forward_into(runtime, x, out);
 }
 
-void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual) const {
+Tensor RMSNorm::forward_into(Runtime &runtime, const Tensor &x, Tensor &out) const {
+    const Tensor weight = weight_.tensor();
+    const float epsilon = static_cast<float>(eps_);
+    if (!out || out->shape() != x->shape() || out->dtype() != x->dtype() || out->device() != runtime.device()) {
+        out = Tensor::empty(runtime, x->shape(), x->dtype());
+    }
+    infinilm::execution::submit<infini::ops::RmsNorm>(runtime,
+                                                      infini::ops::RmsNorm::DefaultConfig(runtime.device().type()), x, weight, epsilon, out);
+    INFINILM_TRACE_OP(RMSNorm, out);
+    return out;
+}
+
+void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual, double residual_scale) const {
     if (!residual) {
         residual = x;
         x = forward(runtime, x);
-    } else {
-        if (device_.type() == Device::Type::kCpu
-            || device_.type() == Device::Type::kNvidia
-            || device_.type() == Device::Type::kIluvatar
-            || device_.type() == Device::Type::kMetax
-            || device_.type() == Device::Type::kMoore
-            || device_.type() == Device::Type::kCambricon
-            || device_.type() == Device::Type::kHygon
-            || device_.type() == Device::Type::kAscend) {
-            const Tensor weight = weight_.tensor();
-            const float epsilon = static_cast<float>(eps_);
-            infinilm::layers::check_add_rms_norm(runtime, x, residual, x, residual, weight);
-            const std::optional<Tensor> ops_weight{weight};
+        return;
+    }
+    const bool fused_device = device_.type() == Device::Type::kCpu
+                              || device_.type() == Device::Type::kNvidia
+                              || device_.type() == Device::Type::kIluvatar
+                              || device_.type() == Device::Type::kMetax
+                              || device_.type() == Device::Type::kMoore
+                              || device_.type() == Device::Type::kCambricon
+                              || device_.type() == Device::Type::kHygon
+                              || device_.type() == Device::Type::kAscend;
+    const bool scaled_device = device_.type() == Device::Type::kCpu
+                               || device_.type() == Device::Type::kNvidia;
+    const float scale = static_cast<float>(residual_scale);
+    if (fused_device && (scale == 1.0f || scaled_device)) {
+        const Tensor weight = weight_.tensor();
+        const float epsilon = static_cast<float>(eps_);
+        infinilm::layers::check_add_rms_norm(runtime, x, residual, x, residual, weight);
+        const std::optional<Tensor> ops_weight{weight};
+        if (scale == 1.0f) {
             infinilm::execution::submit<infini::ops::FusedAddRmsNorm>(runtime,
                                                                       infinilm::execution::implicit_config<infini::ops::FusedAddRmsNorm>(
                                                                           runtime.device().type()),
                                                                       x, residual, ops_weight, epsilon);
             INFINILM_TRACE_OP(AddRMSNorm, x);
         } else {
-            const Tensor weight = weight_.tensor();
-            const float epsilon = static_cast<float>(eps_);
-            infinilm::execution::submit<infini::ops::Add>(runtime,
-                                                          infini::ops::Add::DefaultConfig(runtime.device().type()), x, residual, residual);
-            INFINILM_TRACE_OP(Add, residual);
-            infinilm::execution::submit<infini::ops::RmsNorm>(runtime,
-                                                              infini::ops::RmsNorm::DefaultConfig(runtime.device().type()), residual, weight, epsilon, x);
-            INFINILM_TRACE_OP(RMSNorm, x);
+            infinilm::execution::submit<infini::ops::FusedAddRmsNormScale>(
+                runtime,
+                infinilm::execution::implicit_config<infini::ops::FusedAddRmsNormScale>(
+                    runtime.device().type()),
+                x, residual, ops_weight, epsilon, scale);
+            INFINILM_TRACE_OP(AddRMSNorm, x);
         }
+    } else {
+        const Tensor weight = weight_.tensor();
+        const float epsilon = static_cast<float>(eps_);
+        infinilm::execution::submit<infini::ops::Add>(runtime,
+                                                      infini::ops::Add::DefaultConfig(runtime.device().type()), x, residual, residual);
+        INFINILM_TRACE_OP(Add, residual);
+        if (scale != 1.0f) {
+            infinilm::execution::submit<infini::ops::Mul>(runtime,
+                                                          infini::ops::Mul::DefaultConfig(runtime.device().type()), residual, residual_scale, residual);
+            INFINILM_TRACE_OP(Mul, residual);
+        }
+        infinilm::execution::submit<infini::ops::RmsNorm>(runtime,
+                                                          infini::ops::RmsNorm::DefaultConfig(runtime.device().type()), residual, weight, epsilon, x);
+        INFINILM_TRACE_OP(RMSNorm, x);
+    }
+}
+
+void RMSNorm::forward_norm_add(Runtime &runtime, const Tensor &x, Tensor &residual) const {
+    runtime.assertOwnerThread();
+    if (!x || !residual) {
+        throw std::invalid_argument("FusedRmsNormAdd requires non-null input and residual tensors");
+    }
+    const Tensor weight = weight_.tensor();
+    if (x->device() != runtime.device() || residual->device() != runtime.device() || weight->device() != runtime.device()) {
+        throw std::invalid_argument("FusedRmsNormAdd runtime and tensor devices differ");
+    }
+    if (x->shape() != residual->shape() || x->dtype() != residual->dtype() || x->dtype() != weight->dtype()) {
+        throw std::invalid_argument("FusedRmsNormAdd shapes or dtypes differ");
+    }
+    const bool fused_device = device_.type() == Device::Type::kCpu
+                              || device_.type() == Device::Type::kNvidia;
+    if (fused_device) {
+        const float epsilon = static_cast<float>(eps_);
+        const std::optional<Tensor> ops_weight{weight};
+        infinilm::execution::submit<infini::ops::FusedRmsNormAdd>(
+            runtime,
+            infinilm::execution::implicit_config<infini::ops::FusedRmsNormAdd>(runtime.device().type()),
+            x, residual, ops_weight, epsilon);
+        INFINILM_TRACE_OP(AddRMSNorm, residual);
+    } else {
+        auto normalized = forward(runtime, x);
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+            normalized, residual, residual);
+        INFINILM_TRACE_OP(Add, residual);
     }
 }
 

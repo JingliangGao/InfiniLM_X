@@ -100,6 +100,53 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     return infinilm::layers::linear::dense_projection(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)), bias_opt, alpha, output_dtype_, false);
 }
 
+infinilm::runtime::Tensor NoneQuantization::forward_into(
+    infinilm::runtime::Runtime &runtime,
+    const ParamsMap &params,
+    const infinilm::runtime::Tensor &input,
+    bool has_bias,
+    float alpha,
+    infinilm::runtime::Tensor output) const {
+    if (!output) {
+        return {};
+    }
+    auto weight = params.at("weight");
+    std::optional<infinilm::runtime::Tensor> bias_opt;
+    if (has_bias) {
+        bias_opt = params.at("bias");
+    }
+    const auto current_layout = weight_layout(weight);
+    if (current_layout == WeightLayout::AscendNz) {
+        return {};
+    }
+    auto input_contiguous = input->contiguous(runtime);
+    if (current_layout == WeightLayout::PackedNd) {
+        return infinilm::layers::linear::dense_projection(
+            runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight),
+            bias_opt, alpha, output_dtype_, true, output);
+    }
+    return infinilm::layers::linear::dense_projection(
+        runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)),
+        bias_opt, alpha, output_dtype_, false, output);
+}
+
+std::optional<size_t> NoneQuantization::local_output_features(const ParamsMap &params) const {
+    const auto weight_it = params.find("weight");
+    if (weight_it == params.end() || !weight_it->second) {
+        return std::nullopt;
+    }
+    const auto &weight = weight_it->second;
+    switch (weight_layout(weight)) {
+        case WeightLayout::None:
+            return weight->ndim() == 2 ? std::optional<size_t>{weight->size(0)} : std::nullopt;
+        case WeightLayout::PackedNd:
+            return weight->ndim() == 2 ? std::optional<size_t>{weight->size(1)} : std::nullopt;
+        case WeightLayout::AscendNz:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 std::vector<SplitParam> NoneQuantization::split_params(
     const std::unordered_map<std::string, infinilm::weights::Weight> &params,
     const std::vector<SplitInfo> &splits,

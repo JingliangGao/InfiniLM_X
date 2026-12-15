@@ -26,6 +26,17 @@ public:
     // Forward pass: output = input @ weight.T + bias
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
 
+    // Best-effort output reuse for decode scratch buffers. Dense unquantized
+    // layers write directly into `output` when its shape and dtype match;
+    // other schemes fall back to a fresh allocation and return that tensor.
+    virtual infinilm::runtime::Tensor forward_into(infinilm::runtime::Runtime &runtime,
+                                                    infinilm::runtime::Tensor &input,
+                                                    infinilm::runtime::Tensor &output) const;
+
+    // Local output feature count when forward_into can write into a caller
+    // supplied dense output buffer; nullopt for quantized layouts.
+    std::optional<size_t> local_output_features() const;
+
     // Forward pass with residual connection
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input,
                                       infinilm::runtime::Tensor &residual) const;

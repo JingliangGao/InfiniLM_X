@@ -10,6 +10,7 @@
 #include "gemma4_attention.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_moe.hpp"
+#include "gemma4_workspace.hpp"
 #include <memory>
 #include <utility>
 #include <vector>
@@ -37,6 +38,10 @@ public:
 private:
     std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> down_proj_;
+
+    mutable DecodeScratchBuffer gate_up_buf_;
+    mutable DecodeScratchBuffer activation_buf_;
+    mutable DecodeScratchBuffer down_proj_buf_;
 };
 
 class Gemma4DecoderLayer : public infinilm::weights::ModelWeights {
@@ -64,7 +69,10 @@ public:
         const infinilm::runtime::Tensor &per_layer_input,
         const Gemma4RotaryCache &rope_cache,
         infinilm::global_state::ForwardContext &forward_context,
-        const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
+        const std::vector<std::pair<size_t, size_t>> &vision_spans = {},
+        double residual_scale = 1.0) const;
+
+    double layer_scalar() const { return layer_scalar_val_; }
 
 private:
     size_t layer_idx_{0};
@@ -91,6 +99,11 @@ private:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> per_layer_input_gate_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> per_layer_projection_;
     std::shared_ptr<infinilm::layers::RMSNorm> post_per_layer_input_norm_;
+
+    mutable DecodeScratchBuffer post_attn_norm_buf_;
+    mutable DecodeScratchBuffer ple_gate_buf_;
+    mutable DecodeScratchBuffer ple_proj_buf_;
+    mutable DecodeScratchBuffer ple_post_norm_buf_;
 };
 
 class Gemma4TextModel : public infinilm::weights::ModelWeights {
@@ -143,6 +156,11 @@ private:
 
     std::shared_ptr<Gemma4RotaryCache> rope_sliding_;
     std::shared_ptr<Gemma4RotaryCache> rope_full_;
+
+    mutable DecodeScratchBuffer embeds_buf_;
+    mutable DecodeScratchBuffer ple_tok_buf_;
+    mutable DecodeScratchBuffer ple_proj_buf_;
+    mutable DecodeScratchBuffer ple_norm_buf_;
 };
 
 } // namespace infinilm::models::gemma4
