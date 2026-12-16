@@ -22,6 +22,7 @@ _DEVICE_MAP = {
     "cuda": "cuda",
     "nvidia": "cuda",
     "metax": "metax",
+    "mars": "mars",
     "moore": "musa",
     "iluvatar": "iluvatar",
     "cambricon": "mlu",

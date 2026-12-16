@@ -178,7 +178,7 @@ class BaseConfig:
             type=str,
             default="auto",
             help=(
-                "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
+                "device platform: auto, cpu, nvidia, metax, mars, moore, iluvatar, "
                 "cambricon, ascend, hygon, or backend name "
                 "(cuda/mlu/musa/npu)"
             ),
@@ -520,6 +520,7 @@ class BaseConfig:
                 "ascend",
                 "moore",
                 "metax",
+                "mars",
                 "hygon",
                 "iluvatar",
                 "nvidia",
@@ -539,6 +540,7 @@ class BaseConfig:
                 return device_name
 
         env_checks = [
+            ("mars", ["HPCC_PATH", "HPCC_HOME", "HPCC_ROOT"]),
             ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
             ("hygon", ["DTK_HOME", "DTK_PATH"]),
         ]
@@ -550,7 +552,8 @@ class BaseConfig:
             ("cambricon", ["cnmon"]),
             ("ascend", ["npu-smi"]),
             ("moore", ["mthreads-gmi"]),
-            ("metax", ["mx-smi", "ht-smi"]),
+            ("mars", ["ht-smi"]),
+            ("metax", ["mx-smi"]),
             ("hygon", ["hy-smi"]),
             ("iluvatar", ["ixsmi"]),
             ("nvidia", ["nvidia-smi"]),
@@ -576,6 +579,7 @@ class BaseConfig:
             "cambricon": "mlu",
             "ascend": "npu",
             "metax": "metax",
+            "mars": "mars",
             "moore": "musa",
             "iluvatar": "iluvatar",
             "hygon": "hygon",

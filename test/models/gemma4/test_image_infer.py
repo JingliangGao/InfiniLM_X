@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from infinilm.llm.llm import LLM, SamplingParams
 
+DEVICE = os.environ.get("GEMMA4_DEVICE", "metax")
 DEFAULT_E2B_DIR = "/data/models/gemma-4-E2B-it"
 DEFAULT_MANIFEST = "/data/eval_gemma4/assets/media_manifest.json"
 
@@ -33,7 +34,7 @@ def test_gemma4_e2b_fixed_3_images():
 
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         max_batch_size=1,
         max_cache_len=4096,
@@ -89,7 +90,7 @@ def test_gemma4_e2b_multi_image_no_crash():
 
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         max_batch_size=1,
         max_cache_len=4096,
@@ -137,7 +138,7 @@ def test_gemma4_e2b_image_zero_cpu_fallback():
     env["INFINI_OPS_TRACE_CALLS"] = "1"
     probe = f"""
 from infinilm.llm.llm import LLM, SamplingParams
-llm = LLM(model_path={str(model_dir)!r}, device="metax", cache_type="static", max_batch_size=1, max_cache_len=1024, max_tokens=8, temperature=0.0, top_k=1)
+llm = LLM(model_path={str(model_dir)!r}, device={DEVICE!r}, cache_type="static", max_batch_size=1, max_cache_len=1024, max_tokens=8, temperature=0.0, top_k=1)
 try:
     out = llm.chat(
         messages=[[{{
@@ -166,4 +167,4 @@ finally:
         for line in proc.stderr.splitlines()
         if line.startswith("[INFINI_OPS_TRACE_CALLS] ")
     }
-    assert devs == {"metax"}, f"Unexpected execution devices for E2B image: {devs}"
+    assert devs == {DEVICE}, f"Unexpected execution devices for E2B image: {devs}"

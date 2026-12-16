@@ -17,7 +17,7 @@ struct Gemma4RouterOutput {
 };
 
 /// Gemma 4 top-k MoE router (`Gemma4TextRouter`), executing unscaled RMSNorm,
-/// learned routing projection, and native MetaX TopkSoftmax on GPU, with
+/// learned routing projection, and native TopkSoftmax on GPU, with
 /// `per_expert_scale` applied to selected expert weights.
 class Gemma4TextRouter : public infinilm::weights::ModelWeights {
 public:
@@ -47,7 +47,7 @@ private:
 
 /// Gemma 4 routed expert bank (`Gemma4TextExperts`) backed by packed 3D weights
 /// (`gate_up_proj`, `down_proj`), executing all linear/activation/gather/reduce
-/// operations natively on MetaX GPU without operator-level CPU fallback.
+/// operations natively on the selected GPU without operator-level CPU fallback.
 class Gemma4TextExperts : public infinilm::weights::ModelWeights {
 public:
     Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg);

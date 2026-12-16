@@ -64,8 +64,9 @@ Gemma4TextRouter::Gemma4TextRouter(infinilm::runtime::Runtime &runtime,
       rms_norm_eps_(cfg.rms_norm_eps),
       scalar_root_size_(1.0 / std::sqrt(static_cast<double>(cfg.hidden_size))),
       dtype_(cfg.dtype) {
-    if (runtime.device().type() != infinilm::runtime::Device::Type::kMetax || dtype_ != infinilm::runtime::DataType::kBFloat16) {
-        throw std::runtime_error("Gemma 4 MoE requires BF16 on MetaX.");
+    const auto backend = runtime.device().type();
+    if ((backend != infinilm::runtime::Device::Type::kMetax && backend != infinilm::runtime::Device::Type::kMars) || dtype_ != infinilm::runtime::DataType::kBFloat16) {
+        throw std::runtime_error("Gemma 4 MoE requires BF16 on MetaX or Mars.");
     }
     require_provider<infini::ops::RoutedExperts>(runtime, "RoutedExperts");
     require_provider<infini::ops::Cast>(runtime, "Cast");

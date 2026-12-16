@@ -10,6 +10,7 @@ import pytest
 from infinilm.llm.llm import LLM, SamplingParams
 from infinilm.modeling_utils import _remap_gemma4
 
+DEVICE = os.environ.get("GEMMA4_DEVICE", "metax")
 DEFAULT_26B_DIR = "/data/models/gemma-4-26B-A4B-it"
 DEFAULT_MANIFEST = "/data/eval_gemma4/assets/media_manifest.json"
 
@@ -88,7 +89,7 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback():
 
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         max_batch_size=1,
         max_cache_len=4096,
@@ -141,14 +142,14 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback():
     finally:
         llm.close()
 
-    # Subprocess check guaranteeing zero operator-level CPU fallback on MetaX.
+    # Check the actual provider names in a separate process.
     env = os.environ.copy()
     env["INFINI_OPS_TRACE_CALLS"] = "1"
     probe = f"""
 import json
 from collections import Counter
 from infinilm.llm.llm import LLM, SamplingParams
-llm = LLM(model_path={str(model_dir)!r}, device="metax", cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
+llm = LLM(model_path={str(model_dir)!r}, device={DEVICE!r}, cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
 try:
     out = llm.chat(messages=[[{{"role": "user", "content": "1 + 1 ="}}]], sampling_params=SamplingParams(max_tokens=4, temperature=0.0, top_k=1), use_tqdm=False)
     print("PROBE_TEXT:", repr(out[0].outputs[0].text.strip()))
@@ -168,6 +169,6 @@ finally:
         if line.startswith("[INFINI_OPS_TRACE_CALLS] ")
     ]
     devs = {record["device_type"] for record in records}
-    assert devs == {"metax"}, f"Unexpected execution devices for 26B-A4B MoE: {devs}"
+    assert devs == {DEVICE}, f"Unexpected execution devices for 26B-A4B MoE: {devs}"
     names = {record["operator_name"] for record in records}
     assert {"Cast", "RoutedExperts"} <= names
