@@ -165,6 +165,8 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
             str(tmp_path),
             "--model",
             str(tmp_path / "same model"),
+            "--device",
+            "mars",
             "--tp",
             "2",
             "--modality",
@@ -187,6 +189,8 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     monkeypatch.setattr(benchmark.subprocess, "run", run)
     assert benchmark.main() == 1
     assert list(calls) == ["performance", "trace", "capture", "reference", "compare"]
+    for mode in ("performance", "trace", "capture"):
+        assert calls[mode][calls[mode].index("--device") + 1] == "mars"
     assert calls["capture"][calls["capture"].index("--tp") + 1] == "2"
     assert "--require-benchmark-lengths" in calls["performance"]
     assert "--require-benchmark-lengths" not in calls["trace"]
@@ -254,3 +258,36 @@ def test_strict_compare_rejects_prompt_mismatch(benchmark, monkeypatch, tmp_path
         lambda *_: dict(prompt_id_matches=0, sequence_matches=1, cases=[{}]),
     )
     assert benchmark.main() == 1
+
+
+def test_graph_option_tracks_actual_execution(benchmark, monkeypatch, tmp_path):
+    argv = [
+        "run.py",
+        "suite",
+        "--output",
+        str(tmp_path),
+        "--model",
+        str(tmp_path),
+        "--eval-root",
+        str(tmp_path),
+        "--device",
+        "mars",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = benchmark.parse_args()
+    assert not args.graph
+    argv.append("--graph")
+    args = benchmark.parse_args()
+    for mode in ("performance", "capture", "trace", "_trace_worker"):
+        assert "--graph" in benchmark.model_command(args, mode, tmp_path)
+    assert "--graph" not in benchmark.model_command(args, "reference", tmp_path)
+
+    runner = benchmark.NativeRunner.__new__(benchmark.NativeRunner)
+    runner.execution = {}
+    for mode in ("eager", "mixed_graph", "mixed_graph", "host_replay"):
+        runner._record_step({"mode": mode})
+    assert {key: value["steps"] for key, value in runner.execution.items()} == {
+        "eager": 1,
+        "mixed_graph": 2,
+        "host_replay": 1,
+    }

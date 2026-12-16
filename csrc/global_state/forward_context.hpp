@@ -59,6 +59,8 @@ struct AttentionMetadata {
     std::optional<StaticDecodeHostDescription> static_decode_host;
     // Compiler-only warmup probe; cleared before recording and restored with metadata.
     bool *static_decode_recordable = nullptr;
+    // Plan-owned, refreshed from validated CPU lengths before single-row replay.
+    std::shared_ptr<const size_t> replay_past_length;
     std::optional<StaticPrefillHostDescription> static_prefill_host;
 
     AttentionMetadata() = default;

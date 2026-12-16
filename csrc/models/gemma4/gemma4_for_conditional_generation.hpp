@@ -46,6 +46,7 @@ public:
                                    infinilm::backends::AttentionBackend attention_backend,
                                    const infinilm::layers::moe::EPConfig &ep);
 
+    std::vector<size_t> single_row_decode_layout() const override;
     bool needs_static_prefill_metadata() const override { return true; }
 
     Output forward(const Input &input,

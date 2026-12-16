@@ -6,6 +6,15 @@ against the published checksums. Run from a checkout with a built and installed
 InfiniLM that includes the benchmark trace scopes, registers Gemma 4, and loads
 the target device providers. Use the same checkpoint files for both engines.
 
+## Decode graphs
+
+Pass `--graph` to request single-row static BF16 decode graphs on Mars or MetaX.
+Use `INFINILM_REQUIRE_DEVICE_GRAPH=1` for validation and check the actual
+`execution` counts in the native report. A `mixed_graph` step launches device
+graphs interleaved with host-dispatched device attention. The `capture`
+subcommand saves correctness artifacts and does not enable graphs by itself.
+See the [walkthrough and regression test](../../docs/gemma4_graph_decode.md).
+
 ## Full suite
 
 ```bash
@@ -17,10 +26,48 @@ The suite launches each mode in its own process and writes its exit code to
 `suite.json`. For 31B, use `--tp 2 --hf-device-map balanced`. Set the experiment
 options once when launching the suite.
 
+## Mars X203 and MetaX C550
+
+Use `--device mars` for HPCC and `--device metax` for MACA (the default).
+Build InfiniRT with `-DWITH_CPU=ON` and the target accelerator enabled.
+InfiniLM creates host input tensors via `from_list` before transfer. Rebuild
+InfiniLM after changing InfiniRT because its headers select enabled devices
+at compile time. Install all components into the same prefix.
+
+Both platforms use the operator selection in `docs/ops_metax_gemma4.json`.
+For Mars, set the following InfiniOps CMake options from the InfiniLM root
+in an HPCC environment with `htcc` on PATH.
+
+```bash
+OPS_SRC="$PWD/third_party/InfiniCore/submodules/InfiniOps"
+cmake -S "$OPS_SRC" -B build/ops-mars -DWITH_MARS=ON \
+    -DCMAKE_CXX_COMPILER="$OPS_SRC/scripts/htcc_wrapper.sh" \
+    -DINFINI_OPS_OPS="$PWD/docs/ops_metax_gemma4.json" \
+    -DINFINI_RT_ROOT="$INFINI_ROOT" -DCMAKE_INSTALL_PREFIX="$INFINI_ROOT"
+cmake --build build/ops-mars -j 8
+cmake --install build/ops-mars
+```
+
+After rebuilding and installing InfiniLM, check device availability and run
+the model tests. Tests require local checkpoints and benchmark assets.
+
+```bash
+python -c 'import infinilm._core as c; print(c.get_device_count("cpu"), c.get_device_count("mars"))'
+GEMMA4_DEVICE=mars python -m pytest -rs test/runtime/test_provider_device.py test/models/gemma4
+python scripts/gemma4_eval/run.py trace --device mars --eval-root /data/eval_gemma4 \
+    --model /data/models/gemma-4-E2B-it --output results/mars-e2b
+```
+
+To check the native providers directly, build matching InfiniOps Python
+bindings with `-DGENERATE_PYTHON_BINDINGS=ON`, then run from `$OPS_SRC`.
+
+```bash
+python -m pytest -q -rs --devices mars -- tests/test_{argmax,cast,clip,layer_norm,routed_experts,softplus,tril,triu}.py tests/test_mul.py::test_mul_scalar
+```
+
 ## C550 routed experts for 26B-A4B
 
-The team [InfiniCore fork](https://github.com/for67904-cmd/InfiniCore/commit/489d900058668f7b94e983e5bf548fe6b4329f2f)
-pins the [InfiniOps providers](https://github.com/for67904-cmd/InfiniOps/commit/9b1a4a7f5f59e78d5aa0aa32d4e347dd9cf67fa9).
+Use the InfiniOps revision pinned by the InfiniCore submodule.
 From a clean InfiniLM checkout, synchronize existing submodule URLs before
 updating. This also picks up the nested remote when upgrading an older checkout.
 

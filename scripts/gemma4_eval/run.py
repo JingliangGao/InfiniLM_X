@@ -42,6 +42,8 @@ def version(package):
 
 
 def device_snapshot(device):
+    if device == "mars":
+        return command_output(["ht-smi"])
     if device == "metax":
         return command_output(["mx-smi"])
     if device == "cuda":
@@ -233,6 +235,7 @@ def run_native(worker_args, modalities, workloads):
         worker_args.device,
         worker_args.tp,
         worker_args.cache_len,
+        graph=worker_args.graph,
         pre_transpose=worker_args.pre_transpose,
         weight_load_mode=worker_args.weight_load_mode,
     )
@@ -255,6 +258,8 @@ def run_native(worker_args, modalities, workloads):
             report["timing_scope"] = (
                 "local InfiniLM chat API with media and prompt preprocessing"
             )
+        if worker_args.graph:
+            report["execution"] = runner.execution
         report["device_after_runs"] = device_snapshot(worker_args.device)
         return report
     finally:
@@ -278,9 +283,16 @@ def parse_args():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--eval-root", type=Path)
     parser.add_argument("--model", type=Path)
-    parser.add_argument("--device", default="metax", choices=["metax", "cuda", "cpu"])
+    parser.add_argument(
+        "--device", default="metax", choices=["metax", "mars", "cuda", "cpu"]
+    )
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--cache-len", type=int, default=4096)
+    parser.add_argument(
+        "--graph",
+        action="store_true",
+        help="Request decode graphs and report actual execution modes",
+    )
     parser.add_argument("--pre-transpose", action="store_true")
     parser.add_argument(
         "--weight-load-mode", choices=["async", "sync"], default="async"
@@ -350,6 +362,8 @@ def model_command(args, mode, output):
             "--weight-load-mode",
             args.weight_load_mode,
         ]
+        if args.graph:
+            command.append("--graph")
         if args.pre_transpose:
             command.append("--pre-transpose")
     if mode in ("trace", "_trace_worker") and args.trace_tokens is not None:
@@ -470,7 +484,7 @@ def main():
             cache="static",
             pre_transpose=args.pre_transpose,
             weight_load_mode=args.weight_load_mode,
-            graph=False,
+            graph=args.graph,
             prefix_cache=False,
         )
         report.update(run_native(args, modalities, workloads))
