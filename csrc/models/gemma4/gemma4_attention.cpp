@@ -1,5 +1,6 @@
 #include "gemma4_attention.hpp"
 
+#include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "../models_registry.hpp"
@@ -7,6 +8,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <algorithm>
+#include <base/reshape_and_cache_flash.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -15,6 +17,32 @@
 
 namespace infinilm::models::gemma4 {
 namespace {
+
+// Static graph preparation validates a single physical cache row. Expose its
+// [1,H,S,D] storage as a strided [1,S,H,D] page without copying or rotating it.
+void submit_decode_kv(infinilm::runtime::Runtime &runtime,
+                      const infinilm::runtime::Tensor &key,
+                      const infinilm::runtime::Tensor &value,
+                      const infinilm::runtime::Tensor &slots,
+                      const infinilm::runtime::Tensor &k_cache,
+                      const infinilm::runtime::Tensor &v_cache) {
+    using infinilm::runtime::DataType;
+    if (!slots || slots->ndim() != 1 || slots->size(0) != 1
+        || slots->dtype() != DataType::kInt64 || !slots->is_contiguous()) {
+        throw std::invalid_argument("Gemma4 decode requires one contiguous int64 KV slot");
+    }
+    auto kc = k_cache->permute({0, 2, 1, 3});
+    auto vc = v_cache->permute({0, 2, 1, 3});
+    auto k = key->squeeze(1);
+    auto v = value->squeeze(1);
+    const auto config = infinilm::execution::paged_cache_checks::validate(runtime, kc, vc, k, v, slots);
+    // Same unused scale descriptors as StaticAttention in unquantized auto mode.
+    const infini::ops::Tensor scale{nullptr, {1}, DataType::kFloat32, runtime.device()};
+    infinilm::execution::submit<infini::ops::ReshapeAndCacheFlash>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, config.value(),
+        k, v, slots, scale, scale, std::string{"auto"}, kc, vc);
+    INFINILM_TRACE_OP(PagedCaching, kc);
+}
 
 size_t read_sequence_length(infinilm::runtime::Runtime &runtime,
                             const std::optional<size_t> &snapshot,
@@ -358,12 +386,20 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         INFINILM_TRACE_OP(RMSNorm, v_normed_flat);
         auto v_reshaped = v_normed_flat->view({batch_size, seq_len, num_kv_heads_, head_dim_});
 
-        k_to_cache = k_reshaped->permute({0, 2, 1, 3});
-        v_to_cache = v_reshaped->permute({0, 2, 1, 3});
+        // Warm up the same provider we record. Keep eager as the reference and
+        // preserve the previous mixed graph for API-only InfiniOps profiles.
+        const bool preparing = runtime.isGraphRecording() || attn_meta.static_decode_recordable;
+        if (preparing && seq_len == 1 && kv_cache->size(1) == 1
+            && !infini::ops::ReshapeAndCacheFlash::active_implementation_indices(runtime.device().type()).empty()) {
+            submit_decode_kv(runtime, k_reshaped, v_reshaped, attn_meta.slot_mapping.value(),
+                             k_cache_layer, v_cache_layer);
+        } else {
+            k_to_cache = k_reshaped->permute({0, 2, 1, 3});
+            v_to_cache = v_reshaped->permute({0, 2, 1, 3});
+        }
     }
 
-    // The output address is fixed for the following captured projection. The KV
-    // destination, window and score shape must be recomputed on every replay.
+    // The next projection reads a fixed address. Window and score shape vary on replay.
     auto attn_out = infinilm::runtime::Tensor::empty(
         runtime, {batch_size * num_kv_heads_, num_heads_ / num_kv_heads_ * seq_len, head_dim_}, q_reshaped->dtype());
     // Graph pinning keeps addresses valid, but the eager allocator can reuse

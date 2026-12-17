@@ -15,7 +15,7 @@
 | csrc/execution/submit.hpp 和 csrc/execution/graph/graph.cc | 区分算子录制、设备捕获和回放。DeviceOnly 算子缺少捕获资格时，严格模式报错。 |
 | InfiniOps 的 src/native/cuda/{mars,metax}/ops | capture_safe 是具体实现的承诺。检查算子调用阶段是否在指定流提交、元数据是否在构造阶段就绪、工作区和指针是否稳定。GEMM 只放行单行、单批、beta=0 的 BF16 投影，Embedding 排除 max_norm。 |
 | csrc/engine/rank_worker.cpp | 多 token prefill 没有匹配计划，走 eager。后续 decode 调 get_compiled，命中后调用 graph->run()。 |
-| csrc/models/gemma4/gemma4_attention.cpp | QKV 投影、归一化和 RoPE 可录入设备段。显式主机段按本步长度提交 Copy、Gemm、Softmax、Gemm，输出固定地址供下一段的 O 投影读取。 |
+| csrc/models/gemma4/gemma4_attention.cpp | QKV 投影、归一化和 RoPE 可录入设备段。P0 将非共享层的 K/V 一次写入设备图。显式主机段按本步长度提交 Gemm、Softmax、Gemm，输出固定地址供下一段的 O 投影读取。 |
 
 ## 手算一次跨窗
 
@@ -26,6 +26,8 @@
 | 509 | 509 | 510 | [0,510) | [0,510) |
 | 511 | 511 | 512 | [0,512) | [0,512) |
 | 512 | 512 | 513 | [1,513) | [0,513) |
+
+P0 复用 InfiniOps 的 `ReshapeAndCacheFlash`，语义对齐 vLLM 的 `_custom_ops.reshape_and_cache_flash`。在图预热和录制时，非共享层传入 BF16 K/V [1,H,D]、设备 int64 slot_mapping [1]，以及两块从 [1,H,S,D] 转为 [1,S,H,D] 的零拷贝视图。物理存储仍按头排列。auto 模式不量化，沿用框架静态后端的空 scale 描述。设备读取 slot 后按步幅写入 K 和 V，同一条流保证写后再读。单行时 slot 等于 past。GPU 不检查正数越界，依赖框架在提交前验证。只构建公共 API 的旧配置仍用主机调度的两次 Copy，须用更新的 ops_metax_gemma4.json 重编译并加载对应库。
 
 共享层只读取源层的缓存。录制时若直接执行 narrow 并把生成的地址放进图，每次回放都会写入槽 0。现在 get_compiled 先验证 CPU 长度、行号和槽号，确认 total=past+1，再更新计划持有的 past。主机段执行时读取该值，重新构造视图。所有操作由同一 rank worker 串行调度。
 
@@ -77,4 +79,4 @@ INFINICORE_DISABLE_DEVICE_GRAPH_SEGMENTS=1 python scripts/gemma4_eval/run.py per
 
 ## 后续工作
 
-当前范围是 BF16、TP=1、静态单行、稠密模型。多模态编码与 prefill 仍走 eager，MoE、TP 和多行缓存没有启用此计划。下一步可在 InfiniOps 提供能读取设备端 slot 和长度的静态 KV 注意力算子，保留分组查询、缩放 1.0、滑窗与共享 KV 语义，再测减少主机段的收益。
+当前范围是 BF16、TP=1、静态单行、稠密模型。多模态编码与 prefill 仍走 eager，MoE、TP 和多行缓存没有启用此计划。[实验记录](gemma4_experiments.md) 跟踪验证状态。下一步可在 InfiniOps 提供读取设备端长度的静态 KV 注意力算子，保留分组查询、缩放 1.0、滑窗与共享 KV 语义，再测减少主机段的收益。
