@@ -1,8 +1,14 @@
 #include "gemma4_text.hpp"
 
 #include "../../execution/submit.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../../utils.hpp"
+#include "gemma4_gated_activation.hpp"
 #include "runtime/runtime.hpp"
+#if __has_include("base/residual_add_scale.h")
+#include "base/residual_add_scale.h"
+#define INFINILM_HAS_RESIDUAL_ADD_SCALE 1
+#endif
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -99,9 +105,27 @@ Gemma4MLP::Gemma4MLP(infinilm::runtime::Runtime &runtime,
             rank_info.tp_rank, rank_info.tp_size, rank_info.comm));
 }
 
+#if defined(INFINILM_HAS_GELU_TANH_AND_MUL) && __has_include("base/routed_experts.h")
+void Gemma4MLP::project_local_into(infinilm::runtime::Runtime &runtime,
+                                   infinilm::runtime::Tensor input, infinilm::runtime::Tensor output) const {
+    auto activated = fused_gate_activation(runtime, gate_up_proj_->forward(runtime, input));
+    auto weight = down_proj_->weight();
+    // The 26B TP2 down projection has distinct local and hidden widths.
+    const bool packed = weight->size(0) == activated->shape().back();
+    infinilm::layers::linear::dense_projection(runtime, activated, weight, std::nullopt,
+                                               1.0F, std::nullopt, packed, output);
+}
+#endif
+
 infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime,
                                              const infinilm::runtime::Tensor &hidden_states) const {
     auto x = hidden_states;
+#if defined(INFINILM_HAS_GELU_TANH_AND_MUL)
+    if (can_fuse_gate_up(runtime, x->dtype())) {
+        auto activated = fused_gate_activation(runtime, gate_up_proj_->forward(runtime, x));
+        return down_proj_->forward(runtime, activated);
+    }
+#endif
     infinilm::runtime::Tensor gate;
     infinilm::runtime::Tensor up;
     if (x->ndim() == 3 && x->size(0) == 1 && x->size(1) == 1) {
@@ -129,6 +153,13 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
       hidden_size_(cfg.hidden_size),
       ple_dim_(cfg.hidden_size_per_layer_input),
       enable_moe_block_(cfg.enable_moe_block) {
+#if defined(INFINILM_HAS_GELU_TANH_AND_MUL) && __has_include("base/routed_experts.h")
+    pair_decode_reductions_ = enable_moe_block_ && rank_info.tp_size == 2 && hidden_size_ == 2816
+                           && cfg.layer_intermediate_size(layer_idx) == 2112
+                           && cfg.moe_intermediate_size == 704 && cfg.num_experts == 128
+                           && runtime.device().type() == infinilm::runtime::Device::Type::kMetax
+                           && can_fuse_gate_up(runtime, cfg.dtype);
+#endif
     self_attn_ = this->bind_child(
         "self_attn",
         std::make_shared<Gemma4Attention>(runtime, cfg, layer_idx, rank_info, attention_backend));
@@ -154,7 +185,7 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
 
     if (enable_moe_block_) {
         router_ = this->bind_child("router", std::make_shared<Gemma4TextRouter>(runtime, cfg));
-        experts_ = this->bind_child("experts", std::make_shared<Gemma4TextExperts>(runtime, cfg));
+        experts_ = this->bind_child("experts", std::make_shared<Gemma4TextExperts>(runtime, cfg, rank_info));
         post_feedforward_layernorm_1_ = this->bind_child(
             "post_feedforward_layernorm_1",
             std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
@@ -183,9 +214,20 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
 
 void Gemma4DecoderLayer::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool) {
     const auto t = layer_scalar_.tensor();
+    fuse_residual_scale_ = false;
     if (!t || t->numel() != 1) {
         return;
     }
+#if defined(INFINILM_HAS_RESIDUAL_ADD_SCALE)
+    // PLE inserts an additional residual update between the add and scale.
+    const auto device = runtime.device().type();
+    if (enable_moe_block_ && ple_dim_ == 0 && device == infinilm::runtime::Device::Type::kMetax
+        && t->dtype() == infinilm::runtime::DataType::kBFloat16
+        && !infini::ops::ResidualAddScale::active_implementation_indices(device).empty()) {
+        fuse_residual_scale_ = true;
+        return;
+    }
+#endif
     runtime.syncStream();
     const auto dt = t->dtype();
     if (dt == infinilm::runtime::DataType::kFloat32) {
@@ -250,20 +292,57 @@ void Gemma4DecoderLayer::forward_with_residual(
 
     // 2. Feed-forward block (fuse residual + h into residual, and pre_feedforward_layernorm into h)
     pre_feedforward_layernorm_->forward_inplace(runtime, h, residual);
-    h = mlp_->forward(runtime, h);
+    infinilm::runtime::Tensor pair;
+#if defined(INFINILM_HAS_GELU_TANH_AND_MUL) && __has_include("base/routed_experts.h")
+    // Only combine latency-bound, single-token reductions. Each projection
+    // writes a different row, and both RMSNorms still see the global sum.
+    if (pair_decode_reductions_ && h->numel() == hidden_size_) {
+        pair = infinilm::runtime::Tensor::empty(runtime, {2, hidden_size_}, h->dtype());
+        auto shared = pair->narrow({{0, 0, 1}})->view(h->shape());
+        mlp_->project_local_into(runtime, h, shared);
+        h = shared;
+    }
+#endif
+    if (!pair) {
+        h = mlp_->forward(runtime, h);
+    }
     if (enable_moe_block_) {
-        auto h1 = post_feedforward_layernorm_1_->forward(runtime, h);
+        infinilm::runtime::Tensor h1;
+        if (!pair) {
+            h1 = post_feedforward_layernorm_1_->forward(runtime, h);
+        }
         const size_t ntokens = residual->numel() / hidden_size_;
         auto flat_residual = residual->contiguous(runtime)->view({ntokens, hidden_size_});
         auto routing = router_->forward(runtime, flat_residual);
         auto h2_in = pre_feedforward_layernorm_2_->forward(runtime, flat_residual);
-        auto h2 = experts_->forward(runtime, h2_in, routing)->view(residual->shape());
+        infinilm::runtime::Tensor h2;
+        if (pair) {
+            experts_->reduce_pair(runtime, h2_in, routing, pair);
+            h1 = post_feedforward_layernorm_1_->forward(runtime, h);
+            h2 = pair->narrow({{0, 1, 1}})->view(residual->shape());
+        } else {
+            h2 = experts_->forward(runtime, h2_in, routing)->view(residual->shape());
+        }
         h2 = post_feedforward_layernorm_2_->forward(runtime, h2);
         gpu_add_inplace(runtime, h1, h2);
         h = h1;
     }
     h = post_feedforward_layernorm_->forward(runtime, h);
 
+#if defined(INFINILM_HAS_RESIDUAL_ADD_SCALE)
+    if (fuse_residual_scale_) {
+        // Keep the BF16 scalar on device and preserve the Add rounding point.
+        auto input = h->contiguous(runtime);
+        residual = residual->contiguous(runtime);
+        infinilm::execution::submit<infini::ops::ResidualAddScale>(
+            runtime, infini::ops::ResidualAddScale::DefaultConfig(runtime.device().type()),
+            input, layer_scalar_.tensor(), residual);
+        INFINILM_TRACE_OP(ResidualAddScale, residual);
+        hidden_states = residual;
+        residual.reset();
+        return;
+    }
+#endif
     // If neither PLE nor non-unit layer_scalar applies, defer residual+h to the next layer's input_layernorm (FusedAddRmsNorm).
     const bool has_unit_scalar = std::abs(layer_scalar_val_ - 1.0) <= 1e-7;
     if (ple_dim_ == 0 && has_unit_scalar) {
@@ -301,8 +380,8 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
         || (rank_info.tp_size > 1 && !rank_info.comm)) {
         throw std::invalid_argument("Gemma4TextModel invalid distributed rank configuration");
     }
-    if (cfg_.enable_moe_block && rank_info.tp_size != 1) {
-        throw std::invalid_argument("Gemma4 MoE currently requires tp_size == 1");
+    if (cfg_.enable_moe_block && cfg_.moe_intermediate_size % static_cast<size_t>(rank_info.tp_size) != 0) {
+        throw std::invalid_argument("Gemma4 moe_intermediate_size must be divisible by tp_size");
     }
     embed_scale_ = round_to_dtype(std::sqrt(static_cast<double>(cfg_.hidden_size)), cfg_.dtype);
     if (cfg_.hidden_size_per_layer_input > 0) {

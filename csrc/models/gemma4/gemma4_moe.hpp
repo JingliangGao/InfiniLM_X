@@ -54,13 +54,23 @@ private:
 /// operations natively on MetaX GPU without operator-level CPU fallback.
 class Gemma4TextExperts : public infinilm::weights::ModelWeights {
 public:
-    Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg);
+    Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg,
+                      const infinilm::engine::distributed::RankInfo &rank);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states_2d,
                                       const Gemma4RouterOutput &routing) const;
 
+    void reduce_pair(infinilm::runtime::Runtime &runtime,
+                     const infinilm::runtime::Tensor &input, const Gemma4RouterOutput &routing,
+                     infinilm::runtime::Tensor pair) const;
+
 private:
+    infinilm::runtime::Tensor forward_local(infinilm::runtime::Runtime &runtime,
+                                            const infinilm::runtime::Tensor &hidden_states_2d,
+                                            const Gemma4RouterOutput &routing, infinilm::runtime::Tensor output = {}) const;
+
+    infinicclComm_t tp_comm_{nullptr};
     size_t num_experts_{0};
     size_t hidden_size_{0};
     size_t moe_intermediate_size_{0};

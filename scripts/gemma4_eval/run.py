@@ -42,6 +42,8 @@ def version(package):
 
 
 def device_snapshot(device):
+    if device == "mars":
+        return command_output(["ht-smi"])
     if device == "metax":
         return command_output(["mx-smi"])
     if device == "cuda":
@@ -167,10 +169,12 @@ def performance(runner, workloads, modalities, trace_tokens=None, trace=False):
         if iterations < 1:
             raise ValueError("At least one measured run is required")
         samples = []
+        lengths = []
         for _ in range(iterations):
             result = runner.run(
                 case, output_tokens, config["ignore_eos"], measure=not trace
             )
+            lengths.append(len(result["input_ids"]))
             observed = len(result["token_ids"])
             if observed != output_tokens:
                 raise RuntimeError(
@@ -180,9 +184,18 @@ def performance(runner, workloads, modalities, trace_tokens=None, trace=False):
                 samples.append(result["metrics"])
         if trace:
             print('[INFINILM_BENCH_CASE] {"id": null}', flush=True)
+        length_match = output_tokens == 128 and (
+            kind != "text" or all(length == 2048 for length in lengths)
+        )
+        if not trace and not length_match:
+            print(
+                f"Diagnostic only: {case.id} has input lengths {lengths} and {output_tokens} output tokens.",
+                flush=True,
+            )
         reports.append(
             {
                 "case": case.identity(),
+                "competition_length_match": length_match,
                 "official_config": config,
                 "actual_output_tokens": output_tokens,
                 "actual_input_tokens": len(result["input_ids"]),
@@ -267,7 +280,9 @@ def parse_args():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--eval-root", type=Path)
     parser.add_argument("--model", type=Path)
-    parser.add_argument("--device", default="metax", choices=["metax", "cuda", "cpu"])
+    parser.add_argument(
+        "--device", default="metax", choices=["metax", "mars", "cuda", "cpu"]
+    )
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--cache-len", type=int, default=4096)
     parser.add_argument("--pre-transpose", action="store_true")
@@ -281,9 +296,12 @@ def parse_args():
     parser.add_argument("--hf-device-map", choices=["balanced", "auto"])
     parser.add_argument("--capture-dir", type=Path)
     parser.add_argument("--reference-dir", type=Path)
+    parser.add_argument("--require-benchmark-lengths", action="store_true")
     parser.add_argument("--require-token-match", action="store_true")
     parser.add_argument("--require-clean-trace", action="store_true")
     args = parser.parse_args()
+    if args.require_benchmark_lengths and args.mode not in ("suite", "performance"):
+        parser.error("--require-benchmark-lengths applies only to suite or performance")
     if args.mode == "compare" and not (args.capture_dir and args.reference_dir):
         parser.error("compare requires --capture-dir and --reference-dir")
     if args.mode != "compare" and not (args.eval_root and args.model):
@@ -340,6 +358,8 @@ def model_command(args, mode, output):
             command.append("--pre-transpose")
     if mode in ("trace", "_trace_worker") and args.trace_tokens is not None:
         command += ["--trace-tokens", str(args.trace_tokens)]
+    if mode == "performance" and args.require_benchmark_lengths:
+        command.append("--require-benchmark-lengths")
     if mode == "trace" and args.require_clean_trace:
         command.append("--require-clean-trace")
     if mode in ("capture", "reference") and args.compare_tokens is not None:
@@ -382,7 +402,11 @@ def main():
         )
         return int(
             args.require_token_match
-            and report["sequence_matches"] != len(report["cases"])
+            and (
+                not report["cases"]
+                or report["prompt_id_matches"] != len(report["cases"])
+                or report["sequence_matches"] != len(report["cases"])
+            )
         )
 
     if args.mode == "trace":
@@ -465,6 +489,7 @@ def main():
             {
                 "modality": row["case"]["modality"],
                 "model_load_ms": report["model_load_ms"],
+                "competition_length_match": row["competition_length_match"],
                 **row["median"],
             }
             for row in report["workloads"]
@@ -475,6 +500,8 @@ def main():
             writer = csv.DictWriter(target, fieldnames=list(summaries[0]))
             writer.writeheader()
             writer.writerows(summaries)
+        if args.require_benchmark_lengths:
+            return int(any(not row["competition_length_match"] for row in summaries))
     return 0
 
 

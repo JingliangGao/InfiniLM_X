@@ -20,6 +20,50 @@ def benchmark(monkeypatch):
     return module
 
 
+def test_gemma4_tp2_decode_collectives(benchmark):
+    from check_tp2_decode import check
+
+    def step(rank, small, paired):
+        calls = [("begin", 0)] + [("allreduce", 5632)] * small
+        calls += [("allreduce", 11264)] * paired + [("end", 0)]
+        return [
+            "[INFINILM_BENCH_TRACE] "
+            + json.dumps(dict(event=event, phase="decode", device=rank, bytes=size))
+            for event, size in calls
+        ]
+
+    first = step("metax:0", 30, 30)
+    second = step("metax:1", 30, 30)
+    assert check(first + second) == {"metax:0": 1, "metax:1": 1}
+    for invalid in [[], first, first + second[:-1], first + step("metax:1", 90, 0)]:
+        with pytest.raises(ValueError):
+            check(invalid)
+
+
+@pytest.mark.parametrize("device, utility", [("mars", "ht-smi"), ("metax", "mx-smi")])
+def test_accelerator_snapshot_uses_selected_device(
+    benchmark, monkeypatch, tmp_path, device, utility
+):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "trace",
+            "--device",
+            device,
+            "--model",
+            str(tmp_path),
+            "--eval-root",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "out"),
+        ],
+    )
+    monkeypatch.setattr(benchmark, "command_output", lambda command: command)
+    assert benchmark.device_snapshot(benchmark.parse_args().device) == [utility]
+
+
 def test_native_timing_uses_actual_input_and_token_arrivals(benchmark, monkeypatch):
     from runners import NativeRunner
     from workloads import Case
@@ -172,6 +216,7 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
             "--hf-device-map",
             "balanced",
             "--require-clean-trace",
+            "--require-benchmark-lengths",
             "--require-token-match",
         ],
     )
@@ -187,6 +232,8 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     assert benchmark.main() == 1
     assert list(calls) == ["performance", "trace", "capture", "reference", "compare"]
     assert calls["capture"][calls["capture"].index("--tp") + 1] == "2"
+    assert "--require-benchmark-lengths" in calls["performance"]
+    assert "--require-benchmark-lengths" not in calls["trace"]
     assert "--require-clean-trace" in calls["trace"]
     assert "--require-token-match" in calls["compare"]
     assert str(result_dir / "capture") in calls["compare"]
@@ -195,3 +242,59 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     outcomes = json.loads((result_dir / "suite.json").read_text(encoding="utf-8"))
     assert outcomes["exit_codes"]["trace"] == 1
     assert outcomes["exit_codes"]["compare"] == 0
+
+
+@pytest.mark.parametrize(
+    "lengths, expected", [([1871, 2048], False), ([2048, 2048], True)]
+)
+def test_text_length_checks_every_measured_run(benchmark, lengths, expected):
+    from workloads import Case
+
+    counts = iter(lengths)
+    config = dict(
+        batch_size=1,
+        temperature=0,
+        top_k=1,
+        ignore_eos=True,
+        output_tokens=128,
+        warmup_runs=0,
+        measured_runs=2,
+    )
+    workloads = SimpleNamespace(
+        config={"text": config},
+        performance_case=lambda *_: Case("text-fixed", "text", "test"),
+    )
+    runner = SimpleNamespace(
+        tokenizer=None,
+        run=lambda *args, **kwargs: dict(
+            input_ids=[1] * next(counts),
+            token_ids=[2] * 128,
+            metrics={"input_tokens": 1},
+        ),
+    )
+    report = benchmark.performance(runner, workloads, ["text"])[0]
+    assert report["competition_length_match"] is expected
+
+
+def test_strict_compare_rejects_prompt_mismatch(benchmark, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "compare",
+            "--capture-dir",
+            str(tmp_path),
+            "--reference-dir",
+            str(tmp_path),
+            "--output",
+            str(tmp_path),
+            "--require-token-match",
+        ],
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "compare_cases",
+        lambda *_: dict(prompt_id_matches=0, sequence_matches=1, cases=[{}]),
+    )
+    assert benchmark.main() == 1

@@ -16,7 +16,10 @@ namespace {
 
 std::vector<int64_t> read_i64_tensor(infinilm::runtime::Runtime &runtime,
                                      const infinilm::runtime::Tensor &t) {
-    auto c = t->contiguous(runtime);
+    if (t->dtype() != infinilm::runtime::DataType::kInt64) {
+        throw std::invalid_argument("Gemma4 media grids and bounds must contain int64 values");
+    }
+    auto c = t->is_contiguous() ? t : t->contiguous(runtime);
     std::vector<int64_t> out(c->numel());
     if (out.empty()) {
         return out;
@@ -185,10 +188,13 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     std::shared_ptr<infinilm::config::ModelConfig> model_config,
     const infinilm::engine::distributed::RankInfo &rank,
     infinilm::backends::AttentionBackend attention_backend,
-    const infinilm::layers::moe::EPConfig &) {
+    const infinilm::layers::moe::EPConfig &ep) {
     models::validate_runtime_construction(model_config, runtime, rank);
     model_config_ = model_config;
     cfg_ = parse_gemma4_text_config(*model_config);
+    if (cfg_.enable_moe_block && ep.backend != infinilm::layers::moe::EPBackend::Disabled) {
+        throw std::invalid_argument("Gemma4 MoE supports tensor parallelism only. Disable expert parallelism.");
+    }
     vcfg_ = parse_gemma4_vision_config(*model_config);
     acfg_ = parse_gemma4_audio_config(*model_config);
     tp_rank_ = rank.tp_rank;

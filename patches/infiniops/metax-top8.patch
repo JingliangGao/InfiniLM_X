@@ -1,0 +1,202 @@
+diff --git a/src/native/cuda/metax/ops/topk_softmax/kernel.cuh b/src/native/cuda/metax/ops/topk_softmax/kernel.cuh
+new file mode 100644
+index 0000000..c294cff
+--- /dev/null
++++ b/src/native/cuda/metax/ops/topk_softmax/kernel.cuh
+@@ -0,0 +1,84 @@
++#pragma once
++
++#include "native/cuda/metax/caster.cuh"
++#include "native/cuda/metax/runtime_.h"
++
++namespace infini::ops {
++
++namespace metax_gemma_router {
++
++using Input = TypeMapType<Device::Type::kMetax, DataType::kBFloat16>;
++
++// One 32-lane group owns all 128 scores. Keep the generic kernel's
++// reduction order, including the full softmax before top-k selection.
++// An expert whose probability rounds to zero can still win a tie.
++template <typename Element>
++__global__ void SelectEight(const Element* logits, float* weights,
++                            int32_t* indices, int32_t* slots, int32_t tokens) {
++  constexpr unsigned mask = 0xffffffffu;
++  const int lane = threadIdx.x;
++  const int token = blockIdx.x;
++  float p[4];
++#pragma unroll
++  for (int i = 0; i < 4; ++i)
++    p[i] = Caster<Device::Type::kMetax>::Cast<float>(
++        logits[static_cast<size_t>(token) * 128 + i * 32 + lane]);
++  float peak = fmaxf(fmaxf(p[0], p[2]), fmaxf(p[1], p[3]));
++#pragma unroll
++  for (int d = 16; d > 0; d >>= 1)
++    peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 32));
++#pragma unroll
++  for (int i = 0; i < 4; ++i) p[i] = expf(p[i] - peak);
++  float sum = (p[0] + p[2]) + (p[1] + p[3]);
++#pragma unroll
++  for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(mask, sum, d, 32);
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    const float value = p[i] / sum;
++    p[i] = isfinite(value) ? value : 0.0f;
++  }
++
++  float selected_sum = 0.0f;
++  float selected_value = 0.0f;
++  int selected_id = 0;
++  for (int rank = 0; rank < 8; ++rank) {
++    float best = p[0];
++    int id = lane;
++#pragma unroll
++    for (int i = 1; i < 4; ++i) {
++      if (p[i] > best) {
++        best = p[i];
++        id = i * 32 + lane;
++      }
++    }
++#pragma unroll
++    for (int d = 16; d > 0; d >>= 1) {
++      const float score = __shfl_xor_sync(mask, best, d, 32);
++      const int other = __shfl_xor_sync(mask, id, d, 32);
++      if (score > best || (score == best && other < id)) {
++        best = score;
++        id = other;
++      }
++    }
++    if (lane == rank) {
++      selected_id = id;
++      selected_value = best;
++    }
++    selected_sum += best;
++#pragma unroll
++    for (int i = 0; i < 4; ++i)
++      if (id == i * 32 + lane) p[i] = -1.0f;
++  }
++
++  if (lane < 8) {
++    const size_t offset = static_cast<size_t>(token) * 8 + lane;
++    const float scale = selected_sum > 0.0f ? 1.0f / selected_sum : 1.0f;
++    weights[offset] = selected_value * scale;
++    indices[offset] = selected_id;
++    slots[offset] = lane * tokens + token;
++  }
++}
++
++}  // namespace metax_gemma_router
++
++}  // namespace infini::ops
+diff --git a/src/native/cuda/metax/ops/topk_softmax/kernel.h b/src/native/cuda/metax/ops/topk_softmax/kernel.h
+index 9c371f3..e94d51e 100644
+--- a/src/native/cuda/metax/ops/topk_softmax/kernel.h
++++ b/src/native/cuda/metax/ops/topk_softmax/kernel.h
+@@ -1,19 +1,80 @@
+ #ifndef INFINI_OPS_METAX_TOPK_SOFTMAX_KERNEL_H_
+ #define INFINI_OPS_METAX_TOPK_SOFTMAX_KERNEL_H_
+
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
+ #include <utility>
+
+ #include "native/cuda/metax/caster.cuh"
++#include "native/cuda/metax/ops/topk_softmax/kernel.cuh"
+ #include "native/cuda/metax/runtime_.h"
+ #include "native/cuda/ops/topk_softmax/kernel.h"
+
+ namespace infini::ops {
+
++namespace metax_gemma_router {
++
++// A stream can belong to another card even when the tensor metadata matches.
++class DeviceGuard {
++ public:
++  explicit DeviceGuard(int target) {
++    Check(mcGetDevice(&previous_));
++    switched_ = previous_ != target;
++    if (switched_) Check(mcSetDevice(target));
++  }
++
++  ~DeviceGuard() {
++    if (switched_) Check(mcSetDevice(previous_));
++  }
++
++  DeviceGuard(const DeviceGuard&) = delete;
++
++  DeviceGuard& operator=(const DeviceGuard&) = delete;
++
++ private:
++  static void Check(mcError_t status) {
++    if (status != mcSuccess) {
++      std::fprintf(stderr, "%s:%d: %s: %s.\n", __FILE__, __LINE__, __func__,
++                   mcGetErrorString(status));
++      assert(false && "Could not select the MetaX device.");
++      std::abort();
++    }
++  }
++
++  int previous_ = 0;
++
++  bool switched_ = false;
++};
++
++}  // namespace metax_gemma_router
++
+ template <>
+ class Operator<TopkSoftmax, Device::Type::kMetax, 0>
+     : public CudaTopkSoftmax<Runtime<Device::Type::kMetax>> {
+  public:
+   using CudaTopkSoftmax<Runtime<Device::Type::kMetax>>::CudaTopkSoftmax;
++
++  void operator()(const Tensor logits, std::optional<Tensor> bias,
++                  std::optional<Tensor> padding, const bool renormalize,
++                  Tensor weights, Tensor indices, Tensor slots) const override {
++    const metax_gemma_router::DeviceGuard guard(device_index_);
++    if (num_tokens_ == 0 || num_experts_ != 128 || topk_ != 8 ||
++        input_dtype_ != DataType::kBFloat16 ||
++        index_dtype_ != DataType::kInt32 || bias || padding || !renormalize ||
++        softcap_ != 0 || min_sum_ != 0) {
++      return CudaTopkSoftmax::operator()(logits, bias, padding, renormalize,
++                                         weights, indices, slots);
++    }
++    ValidateCallMetadata(logits, bias, padding, renormalize, weights, indices,
++                         slots);
++    metax_gemma_router::SelectEight<<<static_cast<unsigned>(num_tokens_), 32, 0,
++                                      static_cast<mcStream_t>(stream_)>>>(
++        static_cast<const metax_gemma_router::Input*>(logits.data()),
++        static_cast<float*>(weights.data()),
++        static_cast<int32_t*>(indices.data()),
++        static_cast<int32_t*>(slots.data()), static_cast<int32_t>(num_tokens_));
++  }
+ };
+
+ }  // namespace infini::ops
+diff --git a/tests/test_topk_softmax.py b/tests/test_topk_softmax.py
+index 730733e..5341d5f 100644
+--- a/tests/test_topk_softmax.py
++++ b/tests/test_topk_softmax.py
+@@ -406,3 +406,22 @@ _IS_PADDING_SCRIPT = textwrap.dedent(
+     )
+     """
+ )
++
++
++@pytest.mark.parametrize("tokens", [1, 17, 282, 2048])
++def test_topk_softmax_gemma4_bf16(tokens, device):
++    if torch.device(device).type != "cuda" or "metax" not in torch.__version__.lower():
++        pytest.skip("requires MetaX")
++
++    logits = torch.randn(tokens, 128, device=device, dtype=torch.bfloat16)
++    logits[0] = 0
++    outputs = _make_outputs(logits, 8, torch.int32)
++    reference = _make_outputs(logits, 8, torch.int64)
++
++    for group in (outputs, reference):
++        infini.ops.topk_softmax(
++            logits, None, None, True, *group, stream=get_stream(logits.device)
++        )
++
++    for result, expected in zip(outputs, reference, strict=True):
++        torch.testing.assert_close(result, expected.to(result.dtype), rtol=0, atol=0)

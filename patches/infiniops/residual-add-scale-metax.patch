@@ -1,0 +1,142 @@
+diff --git a/src/base/residual_add_scale.h b/src/base/residual_add_scale.h
+new file mode 100644
+index 0000000..c564d18
+--- /dev/null
++++ b/src/base/residual_add_scale.h
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++
++#include "operator.h"
++
++namespace infini::ops {
++
++// In place: residual = BF16(BF16(residual + input) * scale[0]).
++class ResidualAddScale : public Operator<ResidualAddScale> {
++ public:
++  ResidualAddScale(const Tensor input, const Tensor scale, Tensor residual) {
++    if (input.device() != residual.device() ||
++        scale.device() != residual.device() ||
++        input.dtype() != DataType::kBFloat16 ||
++        residual.dtype() != input.dtype() || scale.dtype() != input.dtype() ||
++        input.shape() != residual.shape() || scale.numel() != 1 ||
++        !input.IsContiguous() || !residual.IsContiguous() ||
++        !scale.IsContiguous() || scale.data() == residual.data()) {
++#ifndef NDEBUG
++      std::fprintf(stderr, "%s:%d: %s: invalid BF16 residual or scale.\n",
++                   __FILE__, __LINE__, __func__);
++      assert(false && "Expected contiguous BF16 inputs and a separate scalar.");
++#endif
++      std::abort();
++    }
++  }
++
++  virtual void operator()(const Tensor input, const Tensor scale,
++                          Tensor residual) const = 0;
++};
++
++}  // namespace infini::ops
+diff --git a/src/native/cuda/metax/ops/residual_add_scale/kernel.cuh b/src/native/cuda/metax/ops/residual_add_scale/kernel.cuh
+new file mode 100644
+index 0000000..44ac1f6
+--- /dev/null
++++ b/src/native/cuda/metax/ops/residual_add_scale/kernel.cuh
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include "native/cuda/metax/caster.cuh"
++#include "native/cuda/metax/runtime_.h"
++
++namespace infini::ops {
++
++namespace metax_residual_add_scale {
++
++using Convert = Caster<Device::Type::kMetax>;
++using T = TypeMapType<Device::Type::kMetax, DataType::kBFloat16>;
++
++template <typename Element>
++__global__ void Apply(const Element* input, const Element* scale,
++                      Element* residual, size_t n) {
++  const float factor = Convert::Cast<float>(scale[0]);
++  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
++       i += gridDim.x * blockDim.x) {
++    // Preserve the BF16 rounding point of the original Add and Mul.
++    const T sum = Convert::Cast<T>(Convert::Cast<float>(residual[i]) +
++                                   Convert::Cast<float>(input[i]));
++    residual[i] = Convert::Cast<T>(Convert::Cast<float>(sum) * factor);
++  }
++}
++
++}  // namespace metax_residual_add_scale
++
++}  // namespace infini::ops
+diff --git a/src/native/cuda/metax/ops/residual_add_scale/kernel.h b/src/native/cuda/metax/ops/residual_add_scale/kernel.h
+new file mode 100644
+index 0000000..a28a38c
+--- /dev/null
++++ b/src/native/cuda/metax/ops/residual_add_scale/kernel.h
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++
++#include "base/residual_add_scale.h"
++#include "native/cuda/metax/caster.cuh"
++#include "native/cuda/metax/ops/residual_add_scale/kernel.cuh"
++#include "native/cuda/metax/runtime_.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<ResidualAddScale, Device::Type::kMetax, 0>
++    : public ResidualAddScale {
++ public:
++  using ResidualAddScale::ResidualAddScale;
++
++  void operator()(const Tensor input, const Tensor scale,
++                  Tensor residual) const override {
++    using namespace metax_residual_add_scale;
++    if (!residual.numel()) return;
++    constexpr int threads = 256;
++    const size_t n = residual.numel();
++    const auto blocks = std::min<size_t>(65535, (n + threads - 1) / threads);
++    Apply<<<blocks, threads, 0, static_cast<mcStream_t>(stream_)>>>(
++        static_cast<const T*>(input.data()),
++        static_cast<const T*>(scale.data()), static_cast<T*>(residual.data()),
++        n);
++  }
++};
++
++}  // namespace infini::ops
+diff --git a/tests/test_residual_add_scale.py b/tests/test_residual_add_scale.py
+new file mode 100644
+index 0000000..9373389
+--- /dev/null
++++ b/tests/test_residual_add_scale.py
+@@ -0,0 +1,22 @@
++import infini.ops
++import pytest
++import torch
++
++from tests.utils import get_stream
++
++
++@pytest.mark.parametrize("tokens", [1, 17, 282, 2048])
++def test_residual_add_scale(tokens, device, implementation_index):
++    options = dict(dtype=torch.bfloat16, device=device)
++    x = torch.randn(tokens, 2816, **options)
++    residual = torch.randn_like(x)
++    scale = torch.tensor([0.703125], **options)
++    expected = (residual + x) * scale
++    infini.ops.residual_add_scale(
++        x,
++        scale,
++        residual,
++        stream=get_stream(x.device),
++        implementation_index=implementation_index,
++    )
++    torch.testing.assert_close(residual, expected, rtol=0, atol=0)

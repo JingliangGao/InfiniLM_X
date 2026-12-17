@@ -133,10 +133,9 @@ index 0000000..177bbbe
 +}  // namespace infini::ops
 diff --git a/src/native/cuda/metax/ops/routed_experts/kernel.cuh b/src/native/cuda/metax/ops/routed_experts/kernel.cuh
 new file mode 100644
-index 0000000..d9942cb
 --- /dev/null
 +++ b/src/native/cuda/metax/ops/routed_experts/kernel.cuh
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,205 @@
 +#pragma once
 +
 +#include <mcr/mc_runtime.h>
@@ -210,36 +209,30 @@ index 0000000..d9942cb
 +  return static_cast<uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
 +}
 +
-+static __global__ void CountRoutes(const int *ids, int routes, int experts, int *counts) {
-+  const int expert = blockIdx.x * blockDim.x + threadIdx.x;
-+  if (expert >= experts) return;
-+  int count = 0;
-+  for (int route = 0; route < routes; ++route) count += ids[route] == expert;
-+  counts[expert] = count;
++// Rows of an expert batch are independent. The inverse mapping restores
++// top-k order before FP32 accumulation, irrespective of slot assignment.
++static __global__ void CountRoutes(const int *ids, int routes, int *counts) {
++  const int route = blockIdx.x * blockDim.x + threadIdx.x;
++  if (route < routes) atomicAdd(counts + ids[route], 1);
 +}
 +
 +static __global__ void BuildOffsets(const int *counts, int experts, int *offsets) {
 +  int next = 0;
 +  for (int expert = 0; expert < experts; ++expert) {
 +    offsets[expert] = next;
-+    next += (counts[expert] + kTile - 1) / kTile;
++    next += ((counts[expert] + kTile - 1) / kTile) * kTile;
 +  }
 +}
 +
-+static __global__ void AssignSlots(const int *ids, const int *counts, const int *offsets, int routes,
-+                            int experts, int *block_experts, int *packed_routes, int *route_to_slot) {
-+  const int expert = blockIdx.x * blockDim.x + threadIdx.x;
-+  if (expert >= experts || counts[expert] == 0) return;
-+  const int first = offsets[expert];
-+  const int blocks = (counts[expert] + kTile - 1) / kTile;
-+  for (int block = first; block < first + blocks; ++block) block_experts[block] = expert;
-+  int slot = first * kTile;
-+  for (int route = 0; route < routes; ++route) {
-+    if (ids[route] == expert) {
-+      packed_routes[slot] = route;
-+      route_to_slot[route] = slot++;
-+    }
-+  }
++static __global__ void AssignSlots(const int *ids, int *offsets, int routes, int *block_experts,
++                                   int *packed_routes, int *route_to_slot) {
++  const int route = blockIdx.x * blockDim.x + threadIdx.x;
++  if (route >= routes) return;
++  const int expert = ids[route];
++  const int slot = atomicAdd(offsets + expert, 1);
++  if (slot % kTile == 0) block_experts[slot / kTile] = expert;
++  packed_routes[slot] = route;
++  route_to_slot[route] = slot;
 +}
 +
 +static __global__ void PackInput(const uint16_t *input, const int *packed_routes, int hidden, int top_k,
@@ -319,16 +312,16 @@ index 0000000..d9942cb
 +  const int *block_experts = ids;
 +  const uint16_t *packed_input = input;
 +  if (tokens > 1) {
-+    if (mcMemsetAsync(ws.block_experts, 0xff, blocks * sizeof(int), stream) != mcSuccess ||
++    if (mcMemsetAsync(ws.counts, 0, experts * sizeof(int), stream) != mcSuccess ||
++        mcMemsetAsync(ws.block_experts, 0xff, blocks * sizeof(int), stream) != mcSuccess ||
 +        mcMemsetAsync(ws.packed_routes, 0xff, slots * sizeof(int), stream) != mcSuccess) {
 +      return MCBLAS_STATUS_EXECUTION_FAILED;
 +    }
-+    const int expert_grid = (experts + kThreads - 1) / kThreads;
-+    CountRoutes<<<expert_grid, kThreads, 0, stream>>>(ids, shape.Routes(), experts, ws.counts);
++    const int route_grid = (shape.Routes() + kThreads - 1) / kThreads;
++    CountRoutes<<<route_grid, kThreads, 0, stream>>>(ids, shape.Routes(), ws.counts);
 +    BuildOffsets<<<1, 1, 0, stream>>>(ws.counts, experts, ws.offsets);
-+    AssignSlots<<<expert_grid, kThreads, 0, stream>>>(
-+        ids, ws.counts, ws.offsets, shape.Routes(), experts, ws.block_experts, ws.packed_routes,
-+        ws.route_to_slot);
++    AssignSlots<<<route_grid, kThreads, 0, stream>>>(
++        ids, ws.offsets, shape.Routes(), ws.block_experts, ws.packed_routes, ws.route_to_slot);
 +    PackInput<<<slots, kThreads, 0, stream>>>(input, ws.packed_routes, hidden, top_k, ws.packed_input);
 +    if (mcGetLastError() != mcSuccess) return MCBLAS_STATUS_EXECUTION_FAILED;
 +    block_experts = ws.block_experts;

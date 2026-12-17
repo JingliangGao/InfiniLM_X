@@ -364,37 +364,39 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     auto k_scaled = gpu_mul_scalar(runtime, k_proj_->forward(runtime, hidden_states), k_scale_);
     auto v_proj_out = v_proj_->forward(runtime, hidden_states);
 
-    auto q_blk_src = q_scaled->view({t, num_heads_, head_dim_});
-    if (padded_t > t) {
-        auto q_pad = gpu_fill_shape(runtime, {padded_t, num_heads_, head_dim_}, 0.0, dtype_);
-        auto dst = q_pad->narrow({{0, 0, t}});
+    // Write the padded layout in head order directly. With a single block
+    // the padded K/V tensor is already the entire attention window.
+    auto pad_heads = [&](const infinilm::runtime::Tensor &x, size_t length, size_t offset) {
+        auto padded = gpu_fill_shape(runtime, {num_heads_, length, head_dim_}, 0.0, dtype_);
+        auto dst = padded->narrow({{1, offset, t}});
+        auto src = x->view({t, num_heads_, head_dim_})->permute({1, 0, 2});
         infinilm::execution::submit<infini::ops::Copy>(
-            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
-            q_blk_src, false, dst);
-        q_blk_src = q_pad;
-    }
-    auto queries = q_blk_src->view({num_blocks, chunk_size_, num_heads_, head_dim_})
-                       ->permute({2, 0, 1, 3})
-                       ->contiguous(runtime); // [H, B_blk, chunk, D]
+            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()), src, false, dst);
+        return padded;
+    };
+    auto queries = padded_t == t
+                     ? q_scaled->view({t, num_heads_, head_dim_})->permute({1, 0, 2})->contiguous(runtime)
+                     : pad_heads(q_scaled, padded_t, 0);
 
     auto extract_context = [&](const infinilm::runtime::Tensor &x_2d) {
-        const size_t ctx_buf_len = max_past_horizon_ + t + max_future_horizon_ + context_size_;
+        if (num_blocks == 1) {
+            return pad_heads(x_2d, context_size_, max_past_horizon_);
+        }
+        const size_t ctx_buf_len = max_past_horizon_ + padded_t + max_future_horizon_;
         auto x_pad = gpu_fill_shape(runtime, {ctx_buf_len, num_heads_, head_dim_}, 0.0, dtype_);
         auto x_dst = x_pad->narrow({{0, max_past_horizon_, t}});
         infinilm::execution::submit<infini::ops::Copy>(
             runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
             x_2d->view({t, num_heads_, head_dim_}), false, x_dst);
 
-        auto ctx_bh = infinilm::runtime::Tensor::empty(
-            runtime, {num_blocks, context_size_, num_heads_, head_dim_}, dtype_);
-        for (size_t b = 0; b < num_blocks; ++b) {
-            auto win = x_pad->narrow({{0, b * chunk_size_, context_size_}});
-            auto dst = ctx_bh->narrow({{0, b, 1}})->squeeze(0);
-            infinilm::execution::submit<infini::ops::Copy>(
-                runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
-                win, false, dst);
-        }
-        return ctx_bh->permute({2, 0, 1, 3})->contiguous(runtime); // [H, B_blk, ctx, D]
+        // Adjacent windows overlap. Read them directly in head-major order,
+        // materializing only the packed tensor consumed by the batched GEMM.
+        const auto &stride = x_pad->strides();
+        return x_pad->as_strided(
+                        {num_heads_, num_blocks, context_size_, head_dim_},
+                        {stride[1], static_cast<infinilm::runtime::Stride>(chunk_size_) * stride[0],
+                         stride[0], stride[2]})
+            ->contiguous(runtime);
     };
 
     auto k_ctx = extract_context(k_scaled);

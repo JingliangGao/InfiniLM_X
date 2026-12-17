@@ -57,6 +57,39 @@
 
 ---
 
+### 2.4 计算布局与并行约束
+
+- 使用可选的 `GeluTanhAndMul` 算子时，BF16 视觉 MLP（关闭裁剪）和文本共享 MLP 以一次投影生成 gate、up，再融合近似 GELU 和乘法，保留 GELU 输出的 BF16 舍入。视觉裁剪分支保留独立投影。
+- Gemma 4 的连续 CPU 图像边界、网格尺寸由请求持有，直接用于主机侧调度。像素、位置编码和视觉特征仍在设备上处理。
+- `RoutedExperts` 按 token 与 top-k 专家的分配记录并行计数和分配槽位，按逆映射取回结果，保持每个 token 的 top-k 求和顺序。权重切片复制时合并连续的尾部维度。
+- 视觉塔保持各卡复制。关闭 `use_clipped_linears` 时，Q、K、V 的原始权重键分别写入一个融合投影的三个切片。开启裁剪时，三路投影需保留各自的输入和输出范围。两条路径均由 RMSNorm 输出连续的 `[heads, tokens, head_dim]`，二维 RoPE 通过转置视图原地更新 Q、K。
+- 音频局部注意力的多块 K、V 窗口共用补零后的存储。用 `as_strided` 按块步长构造重叠视图，只读访问，并在批量矩阵乘法前一次性整理为连续布局。单块输入直接按头写入补零后的窗口。
+- 26B-A4B 的专家采用张量并行（TP）。设中间维为 `I`，TP 数为 `P`，要求 `I % P == 0`。当 `P > 1` 时，加载器把 `gate_up_proj` 视为 `[E, 2, I, H]`，与 `down_proj [E, H, I]` 沿同一中间维切分。每卡保留全部专家和路由，计算本地 top-k 加权和，再在专家输出 RMSNorm 前执行一次求和归约。单卡保持原始权重布局。该模型暂不支持专家并行（EP）。
+
+### 2.5 C550 上的 26B 路由与残差
+
+- 按[团队构建说明](../scripts/gemma4_eval/README.md)生成独立的 InfiniOps 源码补丁和算子配置。基于 `stable-infra` 固定版本选取队友实现，子模块指针保持不变。
+- 加载阶段用 MetaX Cast 把专家缩放系数转为 FP32。无 PLE 的 BF16 MoE 层用 `ResidualAddScale` 在设备上读取每层缩放系数，先将残差和舍入为 BF16，再乘系数。缺少对应实现时保留原路径。
+- 可选 `--fast-router` 在 128 选 8、无偏置和掩码、归一化的 BF16 路由上用 32 线程协作，每线程持有 4 个候选。保留完整 softmax 的求和顺序，同分时小编号优先，输出的槽位仍按 `rank * num_tokens + token` 编号。
+
+### 2.6 方向 4、5 接口对照
+
+参考 Transformers 5.24.1 的 `src/transformers/models/gemma4/modeling_gemma4.py`。下表列出本次实际使用的数据类型。T 表示 token 数，H 为 2816，E 为 128，K 为 8，I 为单卡专家中间维 704 或 TP2 每卡 352。算子文件均相对 InfiniOps 根目录。
+
+| 算子及文件 | Transformers 参考类和方法 | 输入与属性 | 输出 | 语义说明 |
+|---|---|---|---|---|
+| `Cast`，`src/native/cuda/metax/ops/cast/kernel.h` | `Gemma4TextRouter.forward` | 专家缩放向量 [E] BF16 | [E] FP32 | 权重加载时一次转换。路由分数在选择后乘以专家缩放系数。 |
+| `TopkSoftmax`，`src/native/cuda/metax/ops/topk_softmax/kernel.h` | `Gemma4TextRouter.forward` | [T,E] BF16 logits，无 bias 与 padding，renormalize 打开 | [T,K] FP32 权重、INT32 编号和槽位 | 先按完整专家轴做 softmax，再选择、归一化。同分优先小编号，与 PyTorch topk 的并列顺序可能不同。槽位是额外的调度信息。 |
+| `RoutedExperts`，`src/base/routed_experts.h` | `Gemma4TextExperts.forward` | 输入 [T,H]、gate/up [E,2I,H]、down [E,H,I] 均为 BF16，分数 [T,K] FP32、编号 [T,K] INT32，激活 gelu_tanh | [T,H] BF16 | 每卡保留全部专家，用局部宽度计算后按 top-k 顺序累加。TP2 跨卡求和，舍入顺序可能与参考实现不同。 |
+| `GeluTanhAndMul`，`src/base/gelu_tanh_and_mul.h` | `Gemma4TextMLP.forward`、`Gemma4VisionMLP.forward` | 最后一维按 gate、up 拼接的 [...,2D] BF16 | [...,D] BF16 | GELU 使用 tanh 近似，乘法前按 BF16 舍入。视觉裁剪分支维持原独立投影。 |
+| `ResidualAddScale`，`src/base/residual_add_scale.h` | `Gemma4TextDecoderLayer.forward` | 连续 input、residual 同形 [...,H] BF16 与单元素 BF16 scale | 原位更新 [...,H] BF16 residual | 加和先舍入再乘系数。仅在 MoE 且无逐层输入时使用，保持残差分支顺序。 |
+| `TopkSoftmax` 与 `Embedding`，`src/base/topk_softmax.h` 和 `src/base/embedding.h` | `Gemma4TextRouter.forward` | [T,128] BF16 路由分数和 [128,1] FP32 缩放表 | 权重及缩放各 [T,8] FP32，编号和槽位各 [T,8] INT32 | MetaX 的 128 专家 Top-8 路由同类型输出分别使用一个 [2T,8] 分配中的两段，缩放查表时视为 [8T,1]。保留数值计算顺序。 |
+| `Add`，`src/base/add.h` | `Gemma4VisionEncoderLayer.forward` | 视觉残差和分支输出 [T,D] BF16，D 为视觉隐藏维 | [T,D] BF16 | MetaX 上每次将和写回分支归一化输出，保留输入，避免为两次加法另分配结果。 |
+
+共享 MLP 和专家输出需要各自的 RMSNorm。26B TP2 在单 token 时将两个局部结果分别写入 [2,H] 的两行，一次 AllReduce 后分别归一化。标准预填充和其他模型保持独立归约。在带完整追踪的 26B TP2 结果上运行 `python scripts/gemma4_eval/check_tp2_decode.py <trace.log>`，每个解码步骤、每卡应各有 30 条 5632 字节和 30 条 11264 字节的归约。
+
+视觉分支使用同文件的 `Gemma4VisionAttention.forward` 作为参考。MetaX 的 16 头、头宽 72、BF16 非分组注意力保持原始 QK、Softmax 和 PV 顺序。PV 的输出使用 [T,16,72] 缓冲区的 [16,T,72] 视图，批次步长为 72，行步长为 1152，省去末尾的连续化复制。
+
 ## 3. Python Processor、Remapper 与多模态调度
 
 - `python/infinilm/processors/gemma4_processor.py`: 封装 `transformers` `AutoProcessor` / `Gemma4Processor`，规范化 OpenAI `messages` 中的 `image_url` / `audio_url` 顺序，生成 `gemma4_mm_tensors` / `gemma4_mm_positions` / `gemma4_mm_grids` / `image_bound`（`modality = 1` 图像, `modality = 2` 音频）。

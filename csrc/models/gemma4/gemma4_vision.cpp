@@ -3,6 +3,7 @@
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "../models_registry.hpp"
+#include "gemma4_gated_activation.hpp"
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
@@ -107,8 +108,11 @@ infinilm::runtime::Tensor gpu_rmsnorm_unscaled(infinilm::runtime::Runtime &runti
 infinilm::runtime::Tensor gpu_gemm(infinilm::runtime::Runtime &runtime,
                                    const infinilm::runtime::Tensor &a,
                                    const infinilm::runtime::Tensor &b,
-                                   const std::vector<size_t> &out_shape) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, out_shape, a->dtype());
+                                   const std::vector<size_t> &out_shape,
+                                   infinilm::runtime::Tensor out = {}) {
+    if (!out) {
+        out = infinilm::runtime::Tensor::empty(runtime, out_shape, a->dtype());
+    }
     const auto selected = infini::ops::Gemm::DefaultConfig(runtime.device().type());
     infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
     gemm_config.set_implementation_index(selected.implementation_index());
@@ -395,18 +399,26 @@ Gemma4VisionAttention::Gemma4VisionAttention(infinilm::runtime::Runtime &runtime
       num_kv_heads_(cfg.num_key_value_heads),
       rms_norm_eps_(cfg.rms_norm_eps) {
     const auto dt = cfg.dtype;
-    q_proj_ = this->bind_child(
-        "q_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, hidden_size_, num_heads_ * head_dim_, cfg.use_clipped_linears, dt));
-    k_proj_ = this->bind_child(
-        "k_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, hidden_size_, num_kv_heads_ * head_dim_, cfg.use_clipped_linears, dt));
-    v_proj_ = this->bind_child(
-        "v_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, hidden_size_, num_kv_heads_ * head_dim_, cfg.use_clipped_linears, dt));
+    if (cfg.use_clipped_linears) {
+        // The three learned input ranges can differ, even for a shared input.
+        auto projection = [&](const char *name, size_t heads) {
+            return this->bind_child(name, std::make_shared<Gemma4ClippableLinear>(
+                                              runtime, hidden_size_, heads * head_dim_, true, dt));
+        };
+        q_proj_ = projection("q_proj", num_heads_);
+        k_proj_ = projection("k_proj", num_kv_heads_);
+        v_proj_ = projection("v_proj", num_kv_heads_);
+    } else {
+        // The vision tower is replicated. Keep the original checkpoint keys,
+        // binding each weight to a slice of one packed projection.
+        qkv_proj_ = std::make_shared<infinilm::layers::linear::QKVParallelLinear>(
+            runtime, hidden_size_, head_dim_, num_heads_, num_kv_heads_,
+            "q_proj.linear", "k_proj.linear", "v_proj.linear",
+            [this](const std::string &name, infinilm::weights::Weight w) {
+                this->bind_weight(name, std::move(w));
+            },
+            nullptr, false, dt, infinilm::engine::distributed::RankInfo(runtime.device()));
+    }
     o_proj_ = this->bind_child(
         "o_proj",
         std::make_shared<Gemma4ClippableLinear>(
@@ -428,21 +440,31 @@ infinilm::runtime::Tensor Gemma4VisionAttention::forward(
     const infinilm::runtime::Tensor &pos_x,
     const infinilm::runtime::Tensor &pos_y) const {
     const size_t n = hidden_states->size(0);
-    auto q = q_norm_->forward(runtime, q_proj_->forward(runtime, hidden_states)->view({n, num_heads_, head_dim_}));
-    auto k = k_norm_->forward(runtime, k_proj_->forward(runtime, hidden_states)->view({n, num_kv_heads_, head_dim_}));
+    // RMSNorm reads strided heads and writes dense [heads, tokens, dim].
+    // RoPE can use transposed views, leaving all three GEMM inputs in place.
+    auto heads_first = [&](const infinilm::runtime::Tensor &x, size_t heads) {
+        return x->view({n, heads, head_dim_})->permute({1, 0, 2});
+    };
+    infinilm::runtime::Tensor q_heads, k_heads, V;
+    if (qkv_proj_) {
+        auto input = hidden_states->view({1, n, hidden_size_});
+        auto [q_raw, k_raw, v_raw] = qkv_proj_->forward_split(runtime, input);
+        q_heads = q_norm_->forward(runtime, heads_first(q_raw, num_heads_));
+        k_heads = k_norm_->forward(runtime, heads_first(k_raw, num_kv_heads_));
+        V = gpu_rmsnorm_unscaled(runtime, heads_first(v_raw, num_kv_heads_), v_norm_ones_, rms_norm_eps_);
+    } else {
+        q_heads = q_norm_->forward(runtime, heads_first(q_proj_->forward(runtime, hidden_states), num_heads_));
+        k_heads = k_norm_->forward(runtime, heads_first(k_proj_->forward(runtime, hidden_states), num_kv_heads_));
+        V = gpu_rmsnorm_unscaled(runtime, heads_first(v_proj_->forward(runtime, hidden_states), num_kv_heads_),
+                                 v_norm_ones_, rms_norm_eps_);
+    }
+    auto q = q_heads->permute({1, 0, 2});
+    auto k = k_heads->permute({1, 0, 2});
     rope_cache.apply_2d_inplace(runtime, q, k, pos_x, pos_y);
 
-    auto v = gpu_rmsnorm_unscaled(
-        runtime, v_proj_->forward(runtime, hidden_states)->view({n, num_kv_heads_, head_dim_}),
-        v_norm_ones_, rms_norm_eps_);
-
     const size_t ngroup = num_heads_ / num_kv_heads_;
-    auto Q = q->view({n, num_kv_heads_, ngroup, head_dim_})
-                 ->permute({1, 2, 0, 3})
-                 ->contiguous(runtime)
-                 ->view({num_kv_heads_, ngroup * n, head_dim_});
-    auto K_T = k->permute({1, 0, 2})->contiguous(runtime)->permute({0, 2, 1});
-    auto V = v->permute({1, 0, 2})->contiguous(runtime);
+    auto Q = q_heads->view({num_kv_heads_, ngroup * n, head_dim_});
+    auto K_T = k_heads->permute({0, 2, 1});
 
     // Bidirectional attention with scaling = 1.0 (because Q and K are RMSNorm'd).
     auto attn_weights = gpu_gemm(runtime, Q, K_T, {num_kv_heads_, ngroup * n, n});
@@ -453,6 +475,15 @@ infinilm::runtime::Tensor Gemma4VisionAttention::forward(
         attn_probs, int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_probs);
     INFINILM_TRACE_OP(CausalSoftmax, attn_probs);
 
+    // Write the head batches into interleaved token rows. Each head has a
+    // distinct column range and the next token starts one hidden width later.
+    if (ngroup == 1 && head_dim_ == 72 && num_heads_ == 16 && runtime.device().type() == infinilm::runtime::Device::Type::kMetax && Q->dtype() == infinilm::runtime::DataType::kBFloat16) {
+        auto out = infinilm::runtime::Tensor::empty(runtime, {n, num_heads_, head_dim_}, V->dtype());
+        auto heads = out->permute({1, 0, 2});
+        gpu_gemm(runtime, attn_weights, V, heads->shape(), heads);
+        auto flat = out->view({n, num_heads_ * head_dim_});
+        return o_proj_->forward(runtime, flat);
+    }
     auto attn_out = gpu_gemm(runtime, attn_weights, V, {num_kv_heads_, ngroup * n, head_dim_});
     auto out_flat = attn_out->view({num_heads_, n, head_dim_})
                         ->permute({1, 0, 2})
@@ -464,14 +495,19 @@ infinilm::runtime::Tensor Gemma4VisionAttention::forward(
 Gemma4VisionMLP::Gemma4VisionMLP(infinilm::runtime::Runtime &runtime,
                                  const Gemma4VisionConfigData &cfg) {
     const auto dt = cfg.dtype;
-    gate_proj_ = this->bind_child(
-        "gate_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, cfg.hidden_size, cfg.intermediate_size, cfg.use_clipped_linears, dt));
-    up_proj_ = this->bind_child(
-        "up_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, cfg.hidden_size, cfg.intermediate_size, cfg.use_clipped_linears, dt));
+    if (cfg.use_clipped_linears || !can_fuse_gate_up(runtime, dt)) {
+        gate_proj_ = this->bind_child("gate_proj", std::make_shared<Gemma4ClippableLinear>(
+                                                       runtime, cfg.hidden_size, cfg.intermediate_size, cfg.use_clipped_linears, dt));
+        up_proj_ = this->bind_child("up_proj", std::make_shared<Gemma4ClippableLinear>(
+                                                   runtime, cfg.hidden_size, cfg.intermediate_size, cfg.use_clipped_linears, dt));
+    } else {
+        gate_up_proj_ = std::make_shared<infinilm::layers::linear::GateUpParallelLinear>(
+            runtime, cfg.hidden_size, cfg.intermediate_size, "gate_proj.linear", "up_proj.linear",
+            [this](const std::string &name, infinilm::weights::Weight w) {
+                this->bind_weight(name, std::move(w));
+            },
+            nullptr, false, dt, infinilm::engine::distributed::RankInfo(runtime.device()));
+    }
     down_proj_ = this->bind_child(
         "down_proj",
         std::make_shared<Gemma4ClippableLinear>(
@@ -481,6 +517,13 @@ Gemma4VisionMLP::Gemma4VisionMLP(infinilm::runtime::Runtime &runtime,
 infinilm::runtime::Tensor Gemma4VisionMLP::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states) const {
+#if defined(INFINILM_HAS_GELU_TANH_AND_MUL)
+    if (gate_up_proj_) {
+        auto x = hidden_states->unsqueeze(0);
+        auto packed = gate_up_proj_->forward(runtime, x);
+        return down_proj_->forward(runtime, fused_gate_activation(runtime, packed)->squeeze(0));
+    }
+#endif
     auto gate = gpu_gelu_tanh(runtime, gate_proj_->forward(runtime, hidden_states));
     auto up = up_proj_->forward(runtime, hidden_states);
     return down_proj_->forward(runtime, gpu_mul(runtime, gate, up));
@@ -510,12 +553,26 @@ infinilm::runtime::Tensor Gemma4VisionEncoderLayer::forward(
     auto h = input_layernorm_->forward(runtime, hidden_states);
     h = self_attn_->forward(runtime, h, rope_cache, pos_x, pos_y);
     h = post_attention_layernorm_->forward(runtime, h);
-    auto hidden = gpu_add(runtime, hidden_states, h);
+    // Norm outputs are private. Reuse them for residual sums without
+    // overwriting the encoder input, which can be shared by the caller.
+    const bool reuse = runtime.device().type() == infinilm::runtime::Device::Type::kMetax
+                    && h->dtype() == infinilm::runtime::DataType::kBFloat16;
+    auto add_residual = [&](const auto &input, const auto &branch) {
+        if (!reuse) {
+            return gpu_add(runtime, input, branch);
+        }
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+            input, branch, branch);
+        INFINILM_TRACE_OP(Add, branch);
+        return branch;
+    };
+    auto hidden = add_residual(hidden_states, h);
 
     auto f = pre_feedforward_layernorm_->forward(runtime, hidden);
     f = mlp_->forward(runtime, f);
     f = post_feedforward_layernorm_->forward(runtime, f);
-    return gpu_add(runtime, hidden, f);
+    return add_residual(hidden, f);
 }
 
 Gemma4VisionEncoder::Gemma4VisionEncoder(infinilm::runtime::Runtime &runtime,

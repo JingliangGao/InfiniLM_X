@@ -890,7 +890,8 @@ void RankWorker::thread_loop() {
                                     forward_context_,
                                     attention_backend_ == backends::AttentionBackend::STATIC_ATTN,
                                     false,
-                                    logical_kv_upper_bound, nsa_proof);
+                                    logical_kv_upper_bound, nsa_proof,
+                                    effective_args.pixel_values.has_value() && model_config_->get<std::string>("model_type") == "gemma4");
                                 if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
                                     && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
                                     && model_args.input_ids && model_args.input_ids.value()->ndim() == 2

@@ -178,7 +178,7 @@ class BaseConfig:
             type=str,
             default="auto",
             help=(
-                "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
+                "device platform: auto, cpu, nvidia, metax, mars, moore, iluvatar, "
                 "cambricon, ascend, hygon, or backend name "
                 "(cuda/mlu/musa/npu)"
             ),
@@ -576,6 +576,7 @@ class BaseConfig:
             "cambricon": "mlu",
             "ascend": "npu",
             "metax": "metax",
+            "mars": "mars",
             "moore": "musa",
             "iluvatar": "iluvatar",
             "hygon": "hygon",

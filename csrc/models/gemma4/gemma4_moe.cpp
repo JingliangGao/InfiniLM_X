@@ -5,6 +5,7 @@
 #define INFINILM_HAS_ROUTED_EXPERTS 1
 #endif
 
+#include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "runtime/runtime.hpp"
@@ -14,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace infinilm::models::gemma4 {
@@ -217,6 +219,20 @@ void Gemma4TextRouter::process_weights_after_loading(infinilm::runtime::Runtime 
         scaled_scale_ = gpu_mul_scalar(runtime, scale_.tensor(), scalar_root_size_);
     }
     if (per_expert_scale_.tensor()) {
+        // The stable profile can expose only Cast's public API. Use the
+        // teammate provider when present, without synchronizing each layer.
+        const auto device = runtime.device().type();
+        if (device == infinilm::runtime::Device::Type::kMetax
+            && dtype_ == infinilm::runtime::DataType::kBFloat16
+            && !infini::ops::Cast::active_implementation_indices(device).empty()) {
+            const auto weights = per_expert_scale_.tensor();
+            auto fp32 = infinilm::runtime::Tensor::empty_parameter(
+                runtime, weights->shape(), infinilm::runtime::DataType::kFloat32);
+            infinilm::execution::submit<infini::ops::Cast>(
+                runtime, infini::ops::Cast::DefaultConfig(device), weights, fp32);
+            per_expert_scale_f32_ = fp32->view({num_experts_, 1});
+            return;
+        }
         runtime.syncStream();
         auto host_vals = tensor_to_f32_host(runtime, per_expert_scale_.tensor());
         per_expert_scale_f32_ = f32_host_to_tensor(
@@ -244,9 +260,24 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
     }
     auto logits = proj_->forward(runtime, h);
 
-    auto scores = infinilm::runtime::Tensor::empty(runtime, {ntokens, top_k_experts_}, infinilm::runtime::DataType::kFloat32);
-    auto indices = infinilm::runtime::Tensor::empty(runtime, {ntokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
-    auto scratch = infinilm::runtime::Tensor::empty(runtime, {ntokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+    // Pack the four top-k and scale outputs into two allocations. Each
+    // view has its own dense rows, including the unused slot indices.
+    const bool pack = runtime.device().type() == infinilm::runtime::Device::Type::kMetax
+                   && top_k_experts_ == 8 && num_experts_ == 128 && per_expert_scale_f32_;
+    auto allocate_pair = [&](auto dtype) {
+        const size_t rows = pack ? 2 * ntokens : ntokens;
+        auto buffer = infinilm::runtime::Tensor::empty(runtime, {rows, top_k_experts_}, dtype);
+        if (pack) {
+            return std::make_pair(buffer->narrow({{0, 0, ntokens}}),
+                                  buffer->narrow({{0, ntokens, ntokens}}));
+        }
+        return std::make_pair(buffer, infinilm::runtime::Tensor{});
+    };
+    auto [scores, scales] = allocate_pair(infinilm::runtime::DataType::kFloat32);
+    auto [indices, scratch] = allocate_pair(infinilm::runtime::DataType::kInt32);
+    if (!scratch) {
+        scratch = infinilm::runtime::Tensor::empty(runtime, {ntokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+    }
 
     infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
     topk_config.set_implementation_index(
@@ -260,8 +291,7 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
 
     const size_t nk = ntokens * top_k_experts_;
     if (per_expert_scale_f32_) {
-        auto gathered_scale = infinilm::runtime::Tensor::empty(
-            runtime, {nk, 1}, infinilm::runtime::DataType::kFloat32);
+        auto gathered_scale = scales ? scales->view({nk, 1}) : infinilm::runtime::Tensor::empty(runtime, {nk, 1}, infinilm::runtime::DataType::kFloat32);
         infinilm::execution::submit<infini::ops::Embedding>(
             runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
             indices->view({nk}), per_expert_scale_f32_, gathered_scale);
@@ -272,8 +302,13 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
     out.num_tokens = ntokens;
     out.top_k = top_k_experts_;
 #if defined(INFINILM_HAS_ROUTED_EXPERTS)
-    if (runtime.device().type() == infinilm::runtime::Device::Type::kMetax
-        && dtype_ == infinilm::runtime::DataType::kBFloat16) {
+    const auto device_type = runtime.device().type();
+    bool has_device_routing = device_type == infinilm::runtime::Device::Type::kMetax;
+#if defined(INFINILM_ENABLE_MARS_ROUTED_EXPERTS)
+    // Only opt in when the installed InfiniOps includes the Mars provider.
+    has_device_routing |= device_type == infinilm::runtime::Device::Type::kMars;
+#endif
+    if (has_device_routing && dtype_ == infinilm::runtime::DataType::kBFloat16) {
         out.device_scores = scores;
         out.device_ids = indices;
         return out;
@@ -294,16 +329,29 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
 }
 
 Gemma4TextExperts::Gemma4TextExperts(infinilm::runtime::Runtime &runtime,
-                                     const Gemma4TextConfigData &cfg)
-    : num_experts_(cfg.num_experts),
+                                     const Gemma4TextConfigData &cfg,
+                                     const infinilm::engine::distributed::RankInfo &rank)
+    : tp_comm_(rank.tp_size > 1 ? rank.comm : nullptr),
+      num_experts_(cfg.num_experts),
       hidden_size_(cfg.hidden_size),
-      moe_intermediate_size_(cfg.moe_intermediate_size),
       top_k_experts_(cfg.top_k_experts),
       dtype_(cfg.dtype) {
-    gate_up_proj_ = infinilm::weights::Weight(
-        runtime, {num_experts_, 2 * moe_intermediate_size_, hidden_size_}, dtype_);
+    if (rank.tp_size <= 0 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size
+        || (rank.tp_size > 1 && !tp_comm_) || cfg.moe_intermediate_size % rank.tp_size != 0) {
+        throw std::invalid_argument("Gemma4TextExperts invalid tensor parallel configuration");
+    }
+    const size_t width = cfg.moe_intermediate_size;
+    moe_intermediate_size_ = width / rank.tp_size;
+    // Expose the gate/up axis while loading so both projections take the same
+    // intermediate slice. The expert kernel still consumes a packed 3D bank.
+    if (rank.tp_size == 1) {
+        gate_up_proj_ = infinilm::weights::Weight(runtime, {num_experts_, 2 * width, hidden_size_}, dtype_);
+    } else {
+        gate_up_proj_ = infinilm::weights::Weight(
+            runtime, {num_experts_, 2, width, hidden_size_}, dtype_, 2, rank.tp_rank, rank.tp_size);
+    }
     down_proj_ = infinilm::weights::Weight(
-        runtime, {num_experts_, hidden_size_, moe_intermediate_size_}, dtype_);
+        runtime, {num_experts_, hidden_size_, width}, dtype_, 2, rank.tp_rank, rank.tp_size);
     this->bind_weight("gate_up_proj", gate_up_proj_);
     this->bind_weight("down_proj", down_proj_);
 
@@ -315,6 +363,29 @@ Gemma4TextExperts::Gemma4TextExperts(infinilm::runtime::Runtime &runtime,
 infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime &runtime,
                                                      const infinilm::runtime::Tensor &hidden_states_2d,
                                                      const Gemma4RouterOutput &routing) const {
+    auto result = forward_local(runtime, hidden_states_2d, routing);
+    // Router and tokens are replicated. Sum once after combining all top-k
+    // contributions and before the decoder's expert-output RMSNorm.
+    if (tp_comm_ && routing.num_tokens > 0) {
+        infinilm::engine::distributed::allreduce_(runtime, result, result, infinicclSum, tp_comm_);
+    }
+    return result;
+}
+
+void Gemma4TextExperts::reduce_pair(infinilm::runtime::Runtime &runtime,
+                                    const infinilm::runtime::Tensor &input, const Gemma4RouterOutput &routing,
+                                    infinilm::runtime::Tensor pair) const {
+    if (!tp_comm_ || !routing.device_ids || routing.num_tokens != 1 || pair->ndim() != 2 || pair->size(0) != 2 || pair->size(1) != hidden_size_ || !pair->is_contiguous()) {
+        throw std::invalid_argument("Invalid Gemma4 paired reduction");
+    }
+    auto expert = pair->narrow({{0, 1, 1}});
+    forward_local(runtime, input, routing, expert);
+    infinilm::engine::distributed::allreduce_(runtime, pair, pair, infinicclSum, tp_comm_);
+}
+
+infinilm::runtime::Tensor Gemma4TextExperts::forward_local(infinilm::runtime::Runtime &runtime,
+                                                           const infinilm::runtime::Tensor &hidden_states_2d,
+                                                           const Gemma4RouterOutput &routing, infinilm::runtime::Tensor output) const {
     const size_t n = routing.num_tokens;
     const size_t k = routing.top_k;
     if (n == 0) {
@@ -322,11 +393,16 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
     }
 
     auto gu_bank = gate_up_proj_.tensor();
+    if (tp_comm_) {
+        gu_bank = gu_bank->view({num_experts_, 2 * moe_intermediate_size_, hidden_size_});
+    }
     auto dn_bank = down_proj_.tensor();
 
 #if defined(INFINILM_HAS_ROUTED_EXPERTS)
     if (routing.device_ids) {
-        auto output = infinilm::runtime::Tensor::empty(runtime, {n, hidden_size_}, dtype_);
+        if (!output) {
+            output = infinilm::runtime::Tensor::empty(runtime, {n, hidden_size_}, dtype_);
+        }
         infinilm::execution::submit<infini::ops::RoutedExperts>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::RoutedExperts::DefaultConfig(runtime.device().type()),

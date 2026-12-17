@@ -109,6 +109,14 @@ class Gemma4VisionAttention : public infinilm::weights::ModelWeights {
 public:
     Gemma4VisionAttention(infinilm::runtime::Runtime &runtime, const Gemma4VisionConfigData &cfg);
 
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (qkv_proj_) {
+            result.push_back(qkv_proj_);
+        }
+        return result;
+    }
+
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const Gemma4VisionRotaryCache &rope_cache,
@@ -122,6 +130,7 @@ private:
     size_t num_kv_heads_{0};
     double rms_norm_eps_{1e-6};
 
+    std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
     std::shared_ptr<Gemma4ClippableLinear> q_proj_;
     std::shared_ptr<Gemma4ClippableLinear> k_proj_;
     std::shared_ptr<Gemma4ClippableLinear> v_proj_;
@@ -135,10 +144,19 @@ class Gemma4VisionMLP : public infinilm::weights::ModelWeights {
 public:
     Gemma4VisionMLP(infinilm::runtime::Runtime &runtime, const Gemma4VisionConfigData &cfg);
 
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (gate_up_proj_) {
+            result.push_back(gate_up_proj_);
+        }
+        return result;
+    }
+
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
 private:
+    std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     std::shared_ptr<Gemma4ClippableLinear> gate_proj_;
     std::shared_ptr<Gemma4ClippableLinear> up_proj_;
     std::shared_ptr<Gemma4ClippableLinear> down_proj_;

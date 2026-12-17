@@ -34,6 +34,9 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
+    void project_local_into(infinilm::runtime::Runtime &runtime,
+                            infinilm::runtime::Tensor input, infinilm::runtime::Tensor output) const;
+
 private:
     std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> down_proj_;
@@ -71,6 +74,8 @@ private:
     size_t hidden_size_{0};
     size_t ple_dim_{0};
     bool enable_moe_block_{false};
+    bool pair_decode_reductions_{false};
+    bool fuse_residual_scale_{false};
     double layer_scalar_val_{1.0};
 
     std::shared_ptr<Gemma4Attention> self_attn_;

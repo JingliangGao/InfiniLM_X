@@ -17,19 +17,90 @@ The suite launches each mode in its own process and writes its exit code to
 `suite.json`. For 31B, use `--tp 2 --hf-device-map balanced`. Set the experiment
 options once when launching the suite.
 
-## C550 routed experts for 26B-A4B
+## BF16 routed experts and gated activation for 26B-A4B
 
-The device-routed BF16 build uses the InfiniOps patch under
-`patches/infiniops/routed-experts-metax.patch` on InfiniOps
-`c81cd47117ca87bc7675c18117bb43eb25301670`. The operator follows the
-unsharded routed-expert input contract in vLLM `fused_experts` and the
-Gemma 4 expert activation and output in Transformers `Gemma4TextExperts`.
-Apply it in a pinned InfiniOps source checkout. Use a separate install prefix
-and include `routed_experts` in the MetaX operator profile:
+### Team build on MetaX C550
+
+The team build pins InfiniLM `7bec0f6`, InfiniCore `05acd4d` and InfiniOps
+`fee8bdd` on `stable-infra`. It uses selected files from InfiniOps
+`dev-dwp` (`5b0886b`, routed experts and Cast) and `dev-gjl` (`adfd7b8`,
+gated activation). The local overlays register the MetaX implementation,
+keep layer scales on device and preserve BF16 rounding. Stage the sources
+outside the checkout so the submodule stays on the pinned commit.
+
+```bash
+ROOT=$(pwd)
+OPS_SRC="$ROOT/third_party/InfiniCore/submodules/InfiniOps"
+git -C "$OPS_SRC" fetch origin dev-dwp dev-gjl
+python scripts/gemma4_eval/prepare_metax_ops.py --output build/team --fast-router
+TEAM_SRC=$(mktemp -d)
+git -C "$OPS_SRC" -c core.autocrlf=false archive HEAD | tar -xf - -C "$TEAM_SRC"
+git -C "$TEAM_SRC" apply "$ROOT/build/team/team-metax.patch"
+OPS_PROFILE="$ROOT/build/team/team-metax.json"
+export CPATH="${MACA_PATH:-/opt/maca}/tools/cu-bridge/include${CPATH:+:$CPATH}"
+```
+
+Use `$TEAM_SRC` as the InfiniOps CMake source and pass
+`-DWITH_METAX=ON -DINFINI_OPS_OPS="$OPS_PROFILE"`. Link the engine against
+the new headers and libraries, InfiniRT and InfiniCCL with MCCL enabled.
+For the router control build omit `--fast-router`. The optional specialization
+handles BF16 logits with 128 experts, eight normalized FP32 weights, INT32
+indices and no bias, padding or softcap. Other cases use the original kernel.
+The standalone `test/bench/gemma4_top8.maca` compares weights, indices and
+slot IDs bit-for-bit to the generic provider on the same device.
+
+Run the submodule's checks from the staged source in addition to InfiniLM
+tests. Use clang-format 21 and Ruff 0.15.22. The Python binding build needs
+InfiniRT, pybind11, libclang and the dependencies in InfiniOps CONTRIBUTING.md.
+Use a fresh build tree, set `INFINI_RT_ROOT` to the installed runtime, and
+use the same operation profile as the engine.
+
+```bash
+cd "$TEAM_SRC"
+mapfile -t changed < <(awk '/^diff --git / {print substr($4,3)}' "$ROOT/build/team/team-metax.patch")
+printf '%s\n' "${changed[@]}" | grep '^src/' | xargs clang-format --dry-run --Werror
+printf '%s\n' "${changed[@]}" | grep '^tests/' | xargs ruff check
+printf '%s\n' "${changed[@]}" | grep '^tests/' | xargs ruff format --check
+cmake -S . -B build-metax -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DINFINI_RT_ROOT="$INFINI_RT_ROOT" -DINFINI_OPS_OPS="$OPS_PROFILE" \
+    -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
+    -DAUTO_DETECT_DEVICES=OFF -DAUTO_DETECT_BACKENDS=OFF \
+    -DWITH_METAX=ON -DWITH_TORCH=OFF -DWITH_CPU=OFF -DWITH_LINKED=OFF \
+    -DGENERATE_PYTHON_BINDINGS=ON
+cmake --build build-metax --target ops -j8
+cmake --install build-metax --prefix "$PWD/build-metax/install/infini"
+export LD_LIBRARY_PATH="$PWD/build-metax/install/infini:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="$PWD/build-metax/install:${PYTHONPATH:-}"
+python -m pytest --devices metax tests/test_{cast,gelu_tanh_and_mul,residual_add_scale,routed_experts,topk_softmax}.py
+bash scripts/dev/test.sh metax --no-build --smoke
+cd "$ROOT"
+```
+
+Run GPU tests serially with model benchmarks. Check the TP2 communication
+pattern with `python scripts/gemma4_eval/check_tp2_decode.py path/to/trace.log`
+on a Gemma 4 26B-A4B TP2 single-request trace. This check is specific to the
+30-layer MetaX configuration with the paired decode reductions enabled.
+
+Check measured input counts after applying the chat template.
+`performance --require-benchmark-lengths` fails on any measured length mismatch.
+Use `--require-token-match` for reference comparisons and
+`trace --require-clean-trace` separately from timing runs.
+
+### Standalone control build
+
+The following two patches are a separate control configuration for
+InfiniOps `fee8bdd`. Start from an unpatched copy. Each tensor-parallel rank
+keeps every expert and computes its slice of the intermediate dimension.
+The engine reduces the expert outputs before RMS normalization. For the
+shared MLP and unclipped vision MLP, the optional gated activation consumes
+packed gate and up projections and preserves the BF16 intermediate rounding.
+Apply the patches in a separate InfiniOps source checkout and install
+under a separate prefix.
 
 ```bash
 ROOT=$(pwd)  # InfiniLM checkout
 git -C "$OPS_SRC" apply "$ROOT/patches/infiniops/routed-experts-metax.patch"
+git -C "$OPS_SRC" apply "$ROOT/patches/infiniops/gelu-tanh-and-mul.patch"
 python - "$ROOT/docs/ops_metax_gemma4.json" "$OPS_PROFILE" <<'PYTHON'
 import json
 import sys
@@ -37,21 +108,35 @@ from pathlib import Path
 
 profile = json.loads(Path(sys.argv[1]).read_text())
 profile["routed_experts"] = {"implementations": [0]}
+profile["gelu_tanh_and_mul"] = {"implementations": [0]}
 Path(sys.argv[2]).write_text(json.dumps(profile, indent=2) + "\n")
 PYTHON
 ```
 
 Pass `-DINFINI_OPS_OPS="$OPS_PROFILE"` to the InfiniOps build and build
 InfiniLM with its installed headers and library. At runtime, use the same
-InfiniOps library. The unified trace should record `RoutedExperts` on
-MetaX. Builds against the pinned headers without the patch use the
-existing MoE path.
+InfiniOps library. Check the trace for `RoutedExperts` and `GeluTanhAndMul`
+on MetaX. Building without the optional operator headers retains the
+original paths. Check that the selected runtime supplies the device enums
+and graph capture headers required by the operator and engine sources.
+
+For an independent Mars build, `--device mars` records `ht-smi`. This
+requires a Mars operator provider. Enable
+`INFINILM_ENABLE_MARS_ROUTED_EXPERTS` only with a provider that registers
+`RoutedExperts` for Mars. TP > 1 also needs a working communication backend.
+Keep those measurements separate from C550 runs.
 
 ```bash
 python scripts/gemma4_eval/run.py suite --eval-root /data/eval_gemma4 \
     --model /data/models/gemma-4-26B-A4B-it --device metax --tp 1 \
     --trace-tokens 8 --compare-tokens 8 --output results/26b-routed
 ```
+
+To validate 26B-A4B tensor parallelism, repeat the suite with `--tp 2` and
+`--output results/26b-routed-tp2` on two devices with a working collective
+backend. Keep expert parallelism disabled. The two ranks split the expert
+intermediate width of 704 into 352 channels each. Check the generated tokens
+against the same reference and inspect both traces before comparing timings.
 
 ## Performance and trace
 

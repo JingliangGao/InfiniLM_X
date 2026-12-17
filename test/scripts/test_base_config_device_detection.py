@@ -45,6 +45,9 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return config.get_device_str(config.device)
 
+    def test_mars_can_be_selected_explicitly(self):
+        self.assertEqual(self.device_string(self.config("--device", "mars")), "mars")
+
     def test_native_priority_and_single_auto_probe(self):
         order = (
             "cambricon",

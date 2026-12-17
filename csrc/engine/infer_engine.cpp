@@ -371,7 +371,8 @@ InferEngine::Input::to_model_input(
     bool snapshot_static_sequence_lengths,
     bool preserve_target_hidden_device,
     size_t logical_kv_upper_bound,
-    std::shared_ptr<const nsa::Proof> nsa_owner) const {
+    std::shared_ptr<const nsa::Proof> nsa_owner,
+    bool keep_host_media_metadata) const {
 
     forward_context.nsa_owner = std::move(nsa_owner);
     auto &runtime = forward_context.require_runtime();
@@ -397,7 +398,8 @@ InferEngine::Input::to_model_input(
                  ? t.value()->to(*source, device)
                  : t.value()->to(*source, runtime);
     };
-    auto to_device_vec = [&](const std::optional<std::vector<infinilm::runtime::Tensor>> &vec)
+    auto to_device_vec = [&](const std::optional<std::vector<infinilm::runtime::Tensor>> &vec,
+                             bool keep_host = false)
         -> std::optional<std::vector<infinilm::runtime::Tensor>> {
         if (!vec.has_value()) {
             return vec;
@@ -405,7 +407,13 @@ InferEngine::Input::to_model_input(
         std::vector<infinilm::runtime::Tensor> result;
         result.reserve(vec->size());
         for (const auto &t : vec.value()) {
-            result.push_back(to_device(t).value());
+            // Gemma reads span bounds and grid dimensions as host metadata.
+            // Keep processor-owned CPU views alive until the forward returns.
+            if (keep_host && t->device().type() == infinilm::runtime::Device::Type::kCpu && t->is_contiguous()) {
+                result.push_back(t);
+            } else {
+                result.push_back(to_device(t).value());
+            }
         }
         return result;
     };
@@ -438,9 +446,9 @@ InferEngine::Input::to_model_input(
         to_device(mamba_init_state_indices),
         to_device(mamba_final_state_indices),
         to_device_vec(pixel_values),
-        to_device_vec(image_bound),
+        to_device_vec(image_bound, keep_host_media_metadata),
         to_device_vec(tgt_sizes),
-        to_device_vec(image_grid_thw),
+        to_device_vec(image_grid_thw, keep_host_media_metadata),
         image_req_ids,
         visual_token_ranges,
         preserve_target_hidden_device

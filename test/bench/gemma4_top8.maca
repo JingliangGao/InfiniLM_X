@@ -1,0 +1,100 @@
+// A separate C550 regression check for patches/infiniops/metax-top8.patch.
+// Compile against the patched InfiniOps sources and generated headers.
+#include "native/cuda/metax/ops/topk_softmax/kernel.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+using namespace infini::ops;
+using Clock = std::chrono::steady_clock;
+using Input = metax_gemma_router::Input;
+
+static void checked(mcError_t status) {
+    if (status != mcSuccess) throw std::runtime_error(mcGetErrorString(status));
+}
+
+template <class T>
+static T *allocate(size_t count) {
+    T *ptr;
+    checked(mcMalloc(reinterpret_cast<void **>(&ptr), count * sizeof(T)));
+    return ptr;
+}
+
+int main() {
+    constexpr int rows = 4096;
+    static_assert(sizeof(Input) == sizeof(uint16_t));
+    auto *x = allocate<Input>(rows * 128);
+    auto *w = allocate<float>(rows * 8);
+    auto *ids = allocate<int32_t>(rows * 8);
+    auto *slots = allocate<int32_t>(rows * 8);
+    std::vector<uint16_t> logits(rows * 128);
+    std::mt19937 gen(1729);
+    std::normal_distribution<float> dist;
+    for (int row = 0; row < rows; ++row) {
+        for (int i = 0; i < 128; ++i) {
+            float value = dist(gen) * 4;
+            switch (row % 9) {
+            case 0: value = 0; break;
+            case 1: value = i % 32; break;
+            case 2: value = (i == 127) ? 200 : -200; break;
+            case 3: value = (i == 47) ? INFINITY : value; break;
+            case 4: value = (i == 0) ? NAN : value; break;
+            case 5: value *= 40; break;
+            }
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            logits[row * 128 + i] = static_cast<uint16_t>(bits >> 16);
+        }
+    }
+    checked(mcMemcpy(x, logits.data(), logits.size() * 2, mcMemcpyHostToDevice));
+    for (int n : {1, 2, 17, 282, 1875, 2048, rows}) {
+        std::cout << "tokens " << n;
+        std::vector<uint32_t> reference;
+        for (int kind : {0, 1}) {
+            auto run = [&]() {
+                if (kind == 0) {
+                    topk_softmax_detail::TopkSoftmaxKernel<256, Device::Type::kMetax, Input, int32_t>
+                        <<<n, 256>>>(x, nullptr, nullptr, w, ids, slots, n, 128, 8, true, 0.0f);
+                } else {
+                    metax_gemma_router::SelectEight<<<n, 32>>>(x, w, ids, slots, n);
+                }
+            };
+            const size_t bytes = n * 8 * sizeof(uint32_t);
+            checked(mcMemset(w, 0x51 + kind, bytes));
+            checked(mcMemset(ids, 0x51 + kind, bytes));
+            checked(mcMemset(slots, 0x51 + kind, bytes));
+            run();
+            checked(mcDeviceSynchronize());
+            std::vector<uint32_t> actual(n * 24);
+            checked(mcMemcpy(actual.data(), w, bytes, mcMemcpyDeviceToHost));
+            checked(mcMemcpy(actual.data() + n * 8, ids, bytes, mcMemcpyDeviceToHost));
+            checked(mcMemcpy(actual.data() + n * 16, slots, bytes, mcMemcpyDeviceToHost));
+            if (!kind) {
+                reference = actual;
+            } else if (reference != actual) {
+                auto pos = std::mismatch(reference.begin(), reference.end(), actual.begin()).first - reference.begin();
+                std::cerr << " mismatch at " << pos << " expected " << reference[pos] << " got " << actual[pos] << std::endl;
+                return 1;
+            }
+            std::vector<double> timings;
+            for (int t = 0; t < 21; ++t) {
+                auto start = Clock::now();
+                for (int i = 0; i < 40; ++i) run();
+                checked(mcDeviceSynchronize());
+                timings.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count() / 40);
+            }
+            std::sort(timings.begin(), timings.end());
+            std::cout << (kind ? " top8_us " : " original_us ") << timings[10];
+        }
+        std::cout << " exact" << std::endl;
+    }
+    checked(mcFree(x));
+    checked(mcFree(w));
+    checked(mcFree(ids));
+    checked(mcFree(slots));
+}
