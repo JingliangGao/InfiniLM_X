@@ -39,11 +39,11 @@ Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
                          const Gemma4VisionConfigData &vcfg,
                          const Gemma4AudioConfigData &acfg,
                          const infinilm::engine::distributed::RankInfo &rank,
-                         infinilm::backends::AttentionBackend attention_backend)
+                         infinilm::backends::AttentionBackend attention_backend, const infinilm::layers::moe::EPConfig &ep)
     : cfg_(cfg), vcfg_(vcfg), acfg_(acfg) {
     language_model_ = this->bind_child(
         "language_model",
-        std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend));
+        std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend, ep));
     if (vcfg_.enabled) {
         vision_tower_ = this->bind_child(
             "vision_tower",
@@ -192,8 +192,13 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     models::validate_runtime_construction(model_config, runtime, rank);
     model_config_ = model_config;
     cfg_ = parse_gemma4_text_config(*model_config);
-    if (cfg_.enable_moe_block && ep.backend != infinilm::layers::moe::EPBackend::Disabled) {
-        throw std::invalid_argument("Gemma4 MoE supports tensor parallelism only. Disable expert parallelism.");
+    if (ep.backend != infinilm::layers::moe::EPBackend::Disabled
+        && (!cfg_.enable_moe_block || ep.backend != infinilm::layers::moe::EPBackend::LocalAllReduce
+            || ep.ep_size != static_cast<size_t>(rank.tp_size) || ep.ep_rank != static_cast<size_t>(rank.tp_rank)
+            || ep.ep_size < 2 || cfg_.num_experts % ep.ep_size != 0
+            || cfg_.num_experts / ep.ep_size < cfg_.top_k_experts
+            || runtime.device().type() != infinilm::runtime::Device::Type::kMetax)) {
+        throw std::invalid_argument("Gemma4 EP requires MetaX MoE, local_allreduce, EP size = TP size > 1 and equal expert shards with at least top-k experts.");
     }
     vcfg_ = parse_gemma4_vision_config(*model_config);
     acfg_ = parse_gemma4_audio_config(*model_config);
@@ -203,7 +208,7 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
 
     model_ = this->bind_child(
         "model",
-        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend));
+        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend, ep));
     if (!cfg_.tie_word_embeddings) {
         lm_head_ = this->bind_child(
             "lm_head",

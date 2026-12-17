@@ -2,6 +2,7 @@
 
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/linear.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
 #include "../../weights/weights.hpp"
 #include "gemma4_config.hpp"
 #include <cstddef>
@@ -16,8 +17,6 @@ struct Gemma4RouterOutput {
     size_t top_k{0};
     infinilm::runtime::Tensor device_scores;
     infinilm::runtime::Tensor device_ids;
-    std::vector<float> topk_weights;
-    std::vector<int32_t> topk_indices;
 };
 
 /// Gemma 4 top-k MoE router (`Gemma4TextRouter`), executing unscaled RMSNorm,
@@ -55,7 +54,7 @@ private:
 class Gemma4TextExperts : public infinilm::weights::ModelWeights {
 public:
     Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg,
-                      const infinilm::engine::distributed::RankInfo &rank);
+                      const infinilm::engine::distributed::RankInfo &rank, const infinilm::layers::moe::EPConfig &ep);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states_2d,
@@ -79,8 +78,7 @@ private:
 
     infinilm::weights::Weight gate_up_proj_;
     infinilm::weights::Weight down_proj_;
-    infinilm::runtime::Tensor ones_k_;
-    infini::ops::GemmConfig gemm_config_{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
+    infinilm::runtime::Tensor expert_map_;
 };
 
 } // namespace infinilm::models::gemma4

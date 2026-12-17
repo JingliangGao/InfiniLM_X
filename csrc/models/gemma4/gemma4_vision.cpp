@@ -1,14 +1,14 @@
 #include "gemma4_vision.hpp"
 
-#include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "../models_registry.hpp"
 #include "gemma4_gated_activation.hpp"
+#include "gemma4_ops.hpp"
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <cmath>
-#include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -75,15 +75,6 @@ infinilm::runtime::Tensor gpu_mul(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
-infinilm::runtime::Tensor gpu_relu(infinilm::runtime::Runtime &runtime,
-                                   const infinilm::runtime::Tensor &a) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, a->shape(), a->dtype());
-    infinilm::execution::submit<infini::ops::Relu>(
-        runtime, infini::ops::Relu::DefaultConfig(runtime.device().type()),
-        a, out);
-    return out;
-}
-
 infinilm::runtime::Tensor gpu_gelu_tanh(infinilm::runtime::Runtime &runtime,
                                         const infinilm::runtime::Tensor &a) {
     auto out = infinilm::runtime::Tensor::empty(runtime, a->shape(), a->dtype());
@@ -125,60 +116,16 @@ infinilm::runtime::Tensor gpu_gemm(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
-double read_scalar_d2h(infinilm::runtime::Runtime &runtime,
-                       const infinilm::runtime::Tensor &t) {
-    if (!t || t->numel() != 1) {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    const auto dt = t->dtype();
-    if (dt == infinilm::runtime::DataType::kFloat32) {
-        float val = 0.0f;
-        if (t->device().type() == infinilm::runtime::Device::Type::kCpu) {
-            std::memcpy(&val, t->data(), sizeof(val));
-        } else {
-            runtime.memcpyD2H(&val, t->data(), sizeof(val));
-        }
-        return static_cast<double>(val);
-    }
-    if (dt == infinilm::runtime::DataType::kBFloat16) {
-        uint16_t bits = 0;
-        if (t->device().type() == infinilm::runtime::Device::Type::kCpu) {
-            std::memcpy(&bits, t->data(), sizeof(bits));
-        } else {
-            runtime.memcpyD2H(&bits, t->data(), sizeof(bits));
-        }
-        return static_cast<double>(bf16_to_f32(bits));
-    }
-    if (dt == infinilm::runtime::DataType::kFloat16) {
-        uint16_t bits = 0;
-        if (t->device().type() == infinilm::runtime::Device::Type::kCpu) {
-            std::memcpy(&bits, t->data(), sizeof(bits));
-        } else {
-            runtime.memcpyD2H(&bits, t->data(), sizeof(bits));
-        }
-        return static_cast<double>(f16_to_f32(bits));
-    }
-    return std::numeric_limits<double>::quiet_NaN();
-}
-
-/// Exact in-range residual clamp on GPU: clamp(x, lo, hi) = x - relu(x - hi) + relu(lo - x).
-/// Keeping both relu terms zero inside [lo, hi] preserves full BF16 precision around 0.
-infinilm::runtime::Tensor gpu_clamp_residual(infinilm::runtime::Runtime &runtime,
-                                             const infinilm::runtime::Tensor &x,
-                                             bool has_min,
-                                             const infinilm::runtime::Tensor &min_t,
-                                             bool has_max,
-                                             const infinilm::runtime::Tensor &neg_max_t) {
-    auto cur = x;
-    if (has_max) {
-        auto over = gpu_relu(runtime, gpu_add_broadcast(runtime, cur, neg_max_t));
-        cur = gpu_add(runtime, cur, gpu_mul_scalar(runtime, over, -1.0));
-    }
-    if (has_min) {
-        auto under = gpu_relu(runtime, gpu_add_broadcast(runtime, gpu_mul_scalar(runtime, cur, -1.0), min_t));
-        cur = gpu_add(runtime, cur, under);
-    }
-    return cur;
+// Device comparisons preserve BF16 bounds even when the input dwarfs the bound.
+infinilm::runtime::Tensor gpu_clip(infinilm::runtime::Runtime &runtime,
+                                   const infinilm::runtime::Tensor &x,
+                                   const infinilm::runtime::Tensor &lo,
+                                   const infinilm::runtime::Tensor &hi) {
+    using Tensor = infinilm::runtime::Tensor;
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    submit_required<infini::ops::Clip>(runtime, "Clip",
+                                       x, std::optional<Tensor>{lo}, std::optional<Tensor>{hi}, out);
+    return out;
 }
 
 } // namespace
@@ -188,12 +135,13 @@ Gemma4ClippableLinear::Gemma4ClippableLinear(infinilm::runtime::Runtime &runtime
                                              size_t out_features,
                                              bool use_clipped_linears,
                                              infinilm::runtime::DataType dtype)
-    : use_clipped_linears_(use_clipped_linears), dtype_(dtype) {
+    : use_clipped_linears_(use_clipped_linears) {
     linear_ = this->bind_child(
         "linear",
         std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
             runtime, in_features, out_features, false, dtype));
     if (use_clipped_linears_) {
+        require_provider<infini::ops::Clip>(runtime, "Clip");
         input_min_ = infinilm::weights::Weight(runtime, {1}, dtype);
         input_max_ = infinilm::weights::Weight(runtime, {1}, dtype);
         output_min_ = infinilm::weights::Weight(runtime, {1}, dtype);
@@ -205,43 +153,16 @@ Gemma4ClippableLinear::Gemma4ClippableLinear(infinilm::runtime::Runtime &runtime
     }
 }
 
-void Gemma4ClippableLinear::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool) {
-    if (!use_clipped_linears_) {
-        return;
-    }
-    runtime.syncStream();
-    auto prepare_min = [&](const infinilm::weights::Weight &w, bool &has_flag, infinilm::runtime::Tensor &dst) {
-        const auto t = w.tensor();
-        const double val = read_scalar_d2h(runtime, t);
-        has_flag = std::isfinite(val);
-        if (has_flag) {
-            dst = t->view({1});
-        }
-    };
-    auto prepare_neg_max = [&](const infinilm::weights::Weight &w, bool &has_flag, infinilm::runtime::Tensor &dst) {
-        const auto t = w.tensor();
-        const double val = read_scalar_d2h(runtime, t);
-        has_flag = std::isfinite(val);
-        if (has_flag) {
-            dst = gpu_mul_scalar(runtime, t->view({1}), -1.0);
-        }
-    };
-    prepare_min(input_min_, has_in_min_, in_min_t_);
-    prepare_neg_max(input_max_, has_in_max_, neg_in_max_t_);
-    prepare_min(output_min_, has_out_min_, out_min_t_);
-    prepare_neg_max(output_max_, has_out_max_, neg_out_max_t_);
-}
-
 infinilm::runtime::Tensor Gemma4ClippableLinear::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states) const {
     auto x = hidden_states;
-    if (use_clipped_linears_ && (has_in_min_ || has_in_max_)) {
-        x = gpu_clamp_residual(runtime, x, has_in_min_, in_min_t_, has_in_max_, neg_in_max_t_);
+    if (use_clipped_linears_) {
+        x = gpu_clip(runtime, x, input_min_.tensor(), input_max_.tensor());
     }
     auto out = linear_->forward(runtime, x);
-    if (use_clipped_linears_ && (has_out_min_ || has_out_max_)) {
-        out = gpu_clamp_residual(runtime, out, has_out_min_, out_min_t_, has_out_max_, neg_out_max_t_);
+    if (use_clipped_linears_) {
+        out = gpu_clip(runtime, out, output_min_.tensor(), output_max_.tensor());
     }
     return out;
 }

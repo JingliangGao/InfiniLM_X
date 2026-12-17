@@ -1,0 +1,44 @@
+#pragma once
+
+#include "../../execution/submit.hpp"
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+// Reduced InfiniOps profiles install all base headers but expose only selected
+// operators via the generated public API in `infini/ops.h`.
+namespace infini::ops {
+class Clip;
+class Softplus;
+class RoutedExperts;
+} // namespace infini::ops
+
+namespace infinilm::models::gemma4 {
+
+template <class Op, class = void>
+inline constexpr bool has_public_op = false;
+
+template <class Op>
+inline constexpr bool has_public_op<Op, std::void_t<decltype(sizeof(Op))>> = true;
+
+template <class Op>
+void require_provider(infinilm::runtime::Runtime &runtime, const char *name) {
+    if constexpr (has_public_op<Op>) {
+        if (!Op::active_implementation_indices(runtime.device().type()).empty()) {
+            return;
+        }
+    }
+    throw std::runtime_error(std::string("Gemma 4 requires an InfiniOps provider for `") + name + "`.");
+}
+
+template <class Op, class... Args>
+void submit_required(infinilm::runtime::Runtime &runtime, const char *name, const Args &...args) {
+    if constexpr (has_public_op<Op>) {
+        infinilm::execution::submit<Op>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                        Op::DefaultConfig(runtime.device().type()), args...);
+    } else {
+        require_provider<Op>(runtime, name);
+    }
+}
+
+} // namespace infinilm::models::gemma4

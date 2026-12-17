@@ -1,0 +1,276 @@
+diff --git a/src/base/routed_experts.h b/src/base/routed_experts.h
+index f2074a4..0858ee5 100644
+--- a/src/base/routed_experts.h
++++ b/src/base/routed_experts.h
+@@ -1,18 +1,20 @@
+ #pragma once
+
+ #include <cassert>
++#include <optional>
+ #include <string>
+
+ #include "operator.h"
+
+ namespace infini::ops {
+
+-// Mirrors the input contract of vLLM fused_experts for an unsharded expert
+-// bank. Routing IDs must be in [0, num_experts).
++// As in vLLM `fused_experts`, optional `expert_map` translates global
++// IDs into local rows. A value of -1 denotes a remote expert.
+ class RoutedExperts : public Operator<RoutedExperts> {
+  public:
+   RoutedExperts(const Tensor hidden, const Tensor gate_up, const Tensor down,
+                 const Tensor scores, const Tensor ids,
++                const std::optional<Tensor> expert_map,
+                 const std::string activation, Tensor out)
+       : tokens_(hidden.size(0)),
+         experts_(gate_up.size(0)),
+@@ -22,6 +24,11 @@ class RoutedExperts : public Operator<RoutedExperts> {
+     assert(hidden.ndim() == 2 && gate_up.ndim() == 3 && down.ndim() == 3);
+     assert(scores.ndim() == 2 && ids.ndim() == 2);
+     assert(ids.shape() == scores.shape() && ids.size(0) == tokens_);
++    assert(!expert_map ||
++           (expert_map->ndim() == 1 && expert_map->size(0) >= experts_ &&
++            expert_map->dtype() == DataType::kInt32 &&
++            expert_map->device() == hidden.device() &&
++            expert_map->IsContiguous()));
+     assert(tokens_ > 0 && experts_ > 0 && top_k_ > 0 && top_k_ <= experts_);
+     assert(gate_up.size(1) == 2 * intermediate_ && gate_up.size(2) == hidden_);
+     assert(down.size(0) == experts_ && down.size(1) == hidden_);
+@@ -42,8 +49,9 @@ class RoutedExperts : public Operator<RoutedExperts> {
+
+   virtual void operator()(const Tensor hidden, const Tensor gate_up,
+                           const Tensor down, const Tensor scores,
+-                          const Tensor ids, const std::string activation,
+-                          Tensor out) const = 0;
++                          const Tensor ids,
++                          const std::optional<Tensor> expert_map,
++                          const std::string activation, Tensor out) const = 0;
+
+  protected:
+   Tensor::Size tokens_;
+diff --git a/src/native/cuda/metax/ops/routed_experts/kernel.cuh b/src/native/cuda/metax/ops/routed_experts/kernel.cuh
+index 4ee8604..0256449 100644
+--- a/src/native/cuda/metax/ops/routed_experts/kernel.cuh
++++ b/src/native/cuda/metax/ops/routed_experts/kernel.cuh
+@@ -45,7 +45,8 @@ T* Reserve(char* base, size_t& bytes, size_t count) {
+ }
+
+ struct Workspace {
+-  int *counts, *offsets, *block_experts, *packed_routes, *route_to_slot;
++  int *local_ids, *counts, *offsets, *block_experts, *packed_routes,
++      *route_to_slot;
+   uint16_t *packed_input, *gate_up, *activated, *down;
+   const void **a, **b;
+   void** c;
+@@ -54,6 +55,7 @@ struct Workspace {
+   Workspace(char* base, Shape shape) {
+     const size_t blocks = shape.Blocks();
+     const size_t slots = blocks * shape.Tile();
++    local_ids = Reserve<int>(base, bytes, shape.Routes());
+     counts = offsets = block_experts = packed_routes = route_to_slot = nullptr;
+     packed_input = nullptr;
+     if (!shape.Direct()) {
+@@ -75,7 +77,8 @@ struct Workspace {
+
+ int Forward(mcblasHandle_t blas, mcStream_t stream, const uint16_t* input,
+             const uint16_t* gate_up, const uint16_t* down, const int* ids,
+-            const float* scores, int tokens, int experts, int top_k, int hidden,
+-            int intermediate, char* workspace, size_t bytes, uint16_t* output);
++            const int* expert_map, int global_experts, const float* scores,
++            int tokens, int experts, int top_k, int hidden, int intermediate,
++            char* workspace, size_t bytes, uint16_t* output);
+
+ }  // namespace infini::ops::metax_routed_experts
+diff --git a/src/native/cuda/metax/ops/routed_experts/kernel.h b/src/native/cuda/metax/ops/routed_experts/kernel.h
+index bc22212..823c7bf 100644
+--- a/src/native/cuda/metax/ops/routed_experts/kernel.h
++++ b/src/native/cuda/metax/ops/routed_experts/kernel.h
+@@ -14,12 +14,19 @@ class Operator<RoutedExperts, Device::Type::kMetax, 0> : public RoutedExperts {
+
+   static bool supports(const Tensor x, const Tensor gu, const Tensor down,
+                        const Tensor scores, const Tensor ids,
++                       const std::optional<Tensor> expert_map,
+                        const std::string activation, Tensor out) {
+     if (x.ndim() != 2 || gu.ndim() != 3 || down.ndim() != 3 ||
+         ids.ndim() != 2 || ids.shape() != scores.shape() ||
+         out.shape() != x.shape() || activation != "gelu_tanh" ||
+         x.device().type() != Device::Type::kMetax)
+       return false;
++    if (expert_map &&
++        (expert_map->ndim() != 1 || expert_map->size(0) < gu.size(0) ||
++         expert_map->size(0) > std::numeric_limits<int>::max() ||
++         expert_map->dtype() != DataType::kInt32 ||
++         expert_map->device() != x.device() || !expert_map->IsContiguous()))
++      return false;
+     for (const auto& t : {x, gu, down, scores, ids, out}) {
+       if (t.device() != x.device() || !t.IsContiguous()) return false;
+       for (const auto size : t.shape())
+@@ -45,10 +52,12 @@ class Operator<RoutedExperts, Device::Type::kMetax, 0> : public RoutedExperts {
+
+   void operator()(const Tensor hidden, const Tensor gate_up, const Tensor down,
+                   const Tensor scores, const Tensor ids,
++                  const std::optional<Tensor> expert_map,
+                   const std::string activation, Tensor out) const override {
+-    moe_detail::Require(
+-        supports(hidden, gate_up, down, scores, ids, activation, out));
++    moe_detail::Require(supports(hidden, gate_up, down, scores, ids, expert_map,
++                                 activation, out));
+     moe_detail::Views({out, hidden, gate_up, down, scores, ids}, 1);
++    if (expert_map) moe_detail::Views({out, *expert_map}, 1);
+     const auto dims = shape();
+     moe_detail::Require(hidden.size(0) == tokens_ &&
+                         hidden.size(1) == hidden_ &&
+@@ -71,6 +80,8 @@ class Operator<RoutedExperts, Device::Type::kMetax, 0> : public RoutedExperts {
+         static_cast<const uint16_t*>(gate_up.data()),
+         static_cast<const uint16_t*>(down.data()),
+         static_cast<const int*>(ids.data()),
++        expert_map ? static_cast<const int*>(expert_map->data()) : nullptr,
++        expert_map ? static_cast<int>(expert_map->size(0)) : 0,
+         static_cast<const float*>(scores.data()), dims.tokens, dims.experts,
+         dims.top_k, dims.hidden, dims.intermediate, static_cast<char*>(scratch),
+         required, static_cast<uint16_t*>(out.data()));
+diff --git a/src/native/cuda/metax/ops/routed_experts/kernel.maca b/src/native/cuda/metax/ops/routed_experts/kernel.maca
+index e6dc583..7596c5f 100644
+--- a/src/native/cuda/metax/ops/routed_experts/kernel.maca
++++ b/src/native/cuda/metax/ops/routed_experts/kernel.maca
+@@ -15,6 +15,16 @@ __device__ inline uint16_t Pack(float value) {
+
+ // Each route reserves a unique row within its expert. The order within an
+ // expert is immaterial because Combine reads the original top-k order.
++// Distinguish an invalid global ID from a valid non-local expert.
++static __global__ void MapRoutes(const int* ids, const int* expert_map,
++                                 int routes, int global_experts,
++                                 int* local_ids) {
++  const int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= routes) return;
++  const int id = ids[i];
++  local_ids[i] = (id >= 0 && id < global_experts) ? expert_map[id] : -2;
++}
++
+ static __global__ void CountRoutes(const int* ids, int routes, int experts,
+                                    int* counts, int* route_to_slot) {
+   const int route = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -93,12 +103,14 @@ static __global__ void Activate(const uint16_t* gate_up, int intermediate,
+
+ static __global__ void Combine(const uint16_t* down, const int* route_to_slot,
+                                const int* ids, int experts, const float* scores,
+-                               int top_k, int hidden, uint16_t* output) {
++                               int top_k, int hidden, bool mapped,
++                               uint16_t* output) {
+   const int token = blockIdx.x;
+   for (int column = threadIdx.x; column < hidden; column += blockDim.x) {
+     float total = 0;
+     for (int k = 0; k < top_k; ++k) {
+       const int route = token * top_k + k;
++      if (mapped && ids[route] == -1) continue;
+       if (ids[route] < 0 || ids[route] >= experts) {
+         total = NAN;
+         break;
+@@ -130,8 +142,9 @@ inline mcblasStatus_t Project(mcblasHandle_t blas, mcStream_t stream,
+
+ int Forward(mcblasHandle_t blas, mcStream_t stream, const uint16_t* input,
+             const uint16_t* gate_up, const uint16_t* down, const int* ids,
+-            const float* scores, int tokens, int experts, int top_k, int hidden,
+-            int intermediate, char* workspace, size_t bytes, uint16_t* output) {
++            const int* expert_map, int global_experts, const float* scores,
++            int tokens, int experts, int top_k, int hidden, int intermediate,
++            char* workspace, size_t bytes, uint16_t* output) {
+   const Shape shape{tokens, experts, top_k, hidden, intermediate};
+   if (!shape.Valid() || !workspace) return MCBLAS_STATUS_INVALID_VALUE;
+   const Workspace ws(workspace, shape);
+@@ -140,6 +153,13 @@ int Forward(mcblasHandle_t blas, mcStream_t stream, const uint16_t* input,
+   if (status != MCBLAS_STATUS_SUCCESS) return status;
+   const int blocks = shape.Blocks();
+   const int slots = blocks * shape.Tile();
++  if (expert_map) {
++    MapRoutes<<<(shape.Routes() + kThreads - 1) / kThreads, kThreads, 0,
++                stream>>>(ids, expert_map, shape.Routes(), global_experts,
++                          ws.local_ids);
++    if (mcGetLastError() != mcSuccess) return MCBLAS_STATUS_EXECUTION_FAILED;
++    ids = ws.local_ids;
++  }
+   const int* block_experts = ids;
+   const uint16_t* packed_input = input;
+   if (!shape.Direct()) {
+@@ -174,8 +194,9 @@ int Forward(mcblasHandle_t blas, mcStream_t stream, const uint16_t* input,
+   status = Project(blas, stream, blocks, shape.Tile(), experts, block_experts,
+                    0, intermediate, hidden, down, ws.activated, ws.down, ws);
+   if (status != MCBLAS_STATUS_SUCCESS) return status;
+-  Combine<<<tokens, kThreads, 0, stream>>>(
+-      ws.down, ws.route_to_slot, ids, experts, scores, top_k, hidden, output);
++  Combine<<<tokens, kThreads, 0, stream>>>(ws.down, ws.route_to_slot, ids,
++                                           experts, scores, top_k, hidden,
++                                           expert_map != nullptr, output);
+   return mcGetLastError() == mcSuccess ? MCBLAS_STATUS_SUCCESS
+                                        : MCBLAS_STATUS_EXECUTION_FAILED;
+ }
+diff --git a/tests/test_routed_experts.py b/tests/test_routed_experts.py
+index 540586a..9088586 100644
+--- a/tests/test_routed_experts.py
++++ b/tests/test_routed_experts.py
+@@ -24,6 +24,7 @@ def test_routed_experts(tokens, device, implementation_index):
+         down,
+         scores,
+         ids,
++        None,
+         "gelu_tanh",
+         out,
+         stream=get_stream(device),
+@@ -68,6 +69,7 @@ def test_gemma_routing_boundary(tokens, device, implementation_index):
+         down,
+         scores,
+         ids,
++        None,
+         "gelu_tanh",
+         out,
+         stream=get_stream(device),
+@@ -77,3 +79,48 @@ def test_gemma_routing_boundary(tokens, device, implementation_index):
+     projected = (8 * x[:, 1:2].float() * (ids.float() + 1)).bfloat16()
+     expected[:, 0] = (projected.float() * scores).sum(dim=1).bfloat16()
+     torch.testing.assert_close(out, expected, atol=0, rtol=0)
++
++
++@pytest.mark.parametrize("tokens", [1, 2, 3, 33, 257])
++@pytest.mark.parametrize("rank", [0, 1])
++def test_routed_experts_local_map(tokens, rank, device, implementation_index):
++    """Check mixed ownership, all-remote tokens and both dispatch layouts."""
++    e, k, h = 8, 4, 32
++    opts = dict(device=device, dtype=torch.bfloat16)
++    x = torch.ones(tokens, h, **opts)
++    gu = torch.zeros(e, 2 * h, h, **opts)
++    gu[:, 0, 0] = 8
++    gu[:, h, 0] = 1
++    down = torch.zeros(e, h, h, **opts)
++    down[:, 0, 0] = torch.arange(1, e + 1, device=device) + e * rank
++    ids = torch.tensor(
++        [[0, 7, 8, 15], [0, 1, 2, 3], [8, 9, 10, 11]], device=device, dtype=torch.int32
++    ).repeat((tokens + 2) // 3, 1)[:tokens]
++    scores = (
++        torch.arange(1, k + 1, device=device, dtype=torch.float32).repeat(tokens, 1)
++        / 16
++    )
++    mapping = torch.full((2 * e,), -1, device=device, dtype=torch.int32)
++    mapping[rank * e : (rank + 1) * e] = torch.arange(
++        e, device=device, dtype=torch.int32
++    )
++    out = torch.empty_like(x)
++    infini.ops.routed_experts(
++        x,
++        gu,
++        down,
++        scores,
++        ids,
++        mapping,
++        "gelu_tanh",
++        out,
++        stream=get_stream(device),
++        implementation_index=implementation_index,
++    )
++    expected = torch.zeros_like(x)
++    expected[:, 0] = (
++        (scores * (ids.float() + 1) * 8 * ((ids >= e * rank) & (ids < e * (rank + 1))))
++        .sum(1)
++        .bfloat16()
++    )
++    torch.testing.assert_close(out, expected, atol=0, rtol=0)

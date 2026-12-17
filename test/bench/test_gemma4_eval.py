@@ -193,6 +193,34 @@ def test_trace_flags_post_load_readback_and_missing_data(benchmark, tmp_path):
     ]
 
 
+@pytest.mark.parametrize("device,tp", [("metax", "1"), ("mars", "2"), ("cpu", "2")])
+def test_ep_rejects_unsupported_device_or_tp(
+    benchmark, tmp_path, monkeypatch, capsys, device, tp
+):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "trace",
+            "--output",
+            str(tmp_path),
+            "--model",
+            ".",
+            "--eval-root",
+            ".",
+            "--expert-parallel",
+            "--device",
+            device,
+            "--tp",
+            tp,
+        ],
+    )
+    with pytest.raises(SystemExit):
+        benchmark.parse_args()
+    assert "--expert-parallel requires" in capsys.readouterr().err
+
+
 def test_suite_applies_shared_config_and_reports_trace_failure(
     benchmark, tmp_path, monkeypatch
 ):
@@ -211,6 +239,7 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
             str(tmp_path / "same model"),
             "--tp",
             "2",
+            "--expert-parallel",
             "--modality",
             "text",
             "--hf-device-map",
@@ -232,6 +261,10 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     assert benchmark.main() == 1
     assert list(calls) == ["performance", "trace", "capture", "reference", "compare"]
     assert calls["capture"][calls["capture"].index("--tp") + 1] == "2"
+    for stage, command in calls.items():
+        assert ("--expert-parallel" in command) == (
+            stage in {"capture", "trace", "performance"}
+        )
     assert "--require-benchmark-lengths" in calls["performance"]
     assert "--require-benchmark-lengths" not in calls["trace"]
     assert "--require-clean-trace" in calls["trace"]

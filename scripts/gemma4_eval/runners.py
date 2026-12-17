@@ -19,6 +19,7 @@ class NativeRunner:
         *,
         pre_transpose=False,
         weight_load_mode="async",
+        expert_parallel=False,
     ):
         from infinilm.llm.llm import LLM
 
@@ -28,6 +29,8 @@ class NativeRunner:
             device=device,
             dtype="bfloat16",
             tensor_parallel_size=tp,
+            moe_ep_backend="local_allreduce" if expert_parallel else "disabled",
+            moe_ep_size=tp if expert_parallel else 1,
             max_batch_size=1,
             max_cache_len=cache_len,
             cache_type="static",

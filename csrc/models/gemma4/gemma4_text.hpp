@@ -48,7 +48,7 @@ public:
                        const Gemma4TextConfigData &cfg,
                        size_t layer_idx,
                        const infinilm::engine::distributed::RankInfo &rank_info,
-                       infinilm::backends::AttentionBackend attention_backend);
+                       infinilm::backends::AttentionBackend attention_backend, const infinilm::layers::moe::EPConfig &ep);
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
@@ -103,7 +103,7 @@ public:
     Gemma4TextModel(infinilm::runtime::Runtime &runtime,
                     const Gemma4TextConfigData &cfg,
                     const infinilm::engine::distributed::RankInfo &rank_info,
-                    infinilm::backends::AttentionBackend attention_backend);
+                    infinilm::backends::AttentionBackend attention_backend, const infinilm::layers::moe::EPConfig &ep);
 
     infinilm::runtime::Tensor forward(
         const infinilm::InfinilmModel::Input &input,

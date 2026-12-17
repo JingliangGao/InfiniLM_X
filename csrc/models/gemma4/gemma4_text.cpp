@@ -148,7 +148,7 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
                                        const Gemma4TextConfigData &cfg,
                                        size_t layer_idx,
                                        const infinilm::engine::distributed::RankInfo &rank_info,
-                                       infinilm::backends::AttentionBackend attention_backend)
+                                       infinilm::backends::AttentionBackend attention_backend, const infinilm::layers::moe::EPConfig &ep)
     : layer_idx_(layer_idx),
       hidden_size_(cfg.hidden_size),
       ple_dim_(cfg.hidden_size_per_layer_input),
@@ -185,7 +185,7 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
 
     if (enable_moe_block_) {
         router_ = this->bind_child("router", std::make_shared<Gemma4TextRouter>(runtime, cfg));
-        experts_ = this->bind_child("experts", std::make_shared<Gemma4TextExperts>(runtime, cfg, rank_info));
+        experts_ = this->bind_child("experts", std::make_shared<Gemma4TextExperts>(runtime, cfg, rank_info, ep));
         post_feedforward_layernorm_1_ = this->bind_child(
             "post_feedforward_layernorm_1",
             std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
@@ -373,7 +373,7 @@ void Gemma4DecoderLayer::forward_with_residual(
 Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
                                  const Gemma4TextConfigData &cfg,
                                  const infinilm::engine::distributed::RankInfo &rank_info,
-                                 infinilm::backends::AttentionBackend attention_backend)
+                                 infinilm::backends::AttentionBackend attention_backend, const infinilm::layers::moe::EPConfig &ep)
     : cfg_(cfg) {
     if (rank_info.pp_size != 1 || rank_info.tp_size <= 0
         || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
@@ -400,7 +400,7 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
     for (size_t i = 0; i < cfg_.num_hidden_layers; ++i) {
         layers_.push_back(this->bind_child(
             "layers." + std::to_string(i),
-            std::make_shared<Gemma4DecoderLayer>(runtime, cfg_, i, rank_info, attention_backend)));
+            std::make_shared<Gemma4DecoderLayer>(runtime, cfg_, i, rank_info, attention_backend, ep)));
     }
 
     norm_ = this->bind_child(

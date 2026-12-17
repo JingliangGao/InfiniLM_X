@@ -17,6 +17,10 @@ SOURCES = {
         "src/native/cuda/metax/float_transform.cuh",
         "src/native/cuda/metax/ops/cast",
         "src/native/cuda/metax/ops/routed_experts",
+        "src/native/cuda/metax/ops/clip",
+        "src/native/cuda/metax/ops/softplus",
+        "tests/test_clip.py",
+        "tests/test_softplus.py",
         "tests/test_routed_experts.py",
     ],
     GJL: [
@@ -25,7 +29,9 @@ SOURCES = {
 }
 
 
-def prepare(src: Path, output: Path, *, fast_router: bool = False):
+def prepare(
+    src: Path, output: Path, *, fast_router: bool = False, expert_parallel: bool = False
+):
     def git(*args, data=None):
         return subprocess.run(
             ["git", "-C", str(src), *args],
@@ -68,12 +74,22 @@ def prepare(src: Path, output: Path, *, fast_router: bool = False):
     )
     if fast_router:
         parts.append((ROOT / "patches/infiniops/metax-top8.patch").read_bytes())
+    # Extend the selected DWP provider with an optional global-to-local map.
+    if expert_parallel:
+        parts.append((ROOT / "patches/infiniops/metax-expert-map.patch").read_bytes())
     patch = b"".join(parts).replace(b"\r\n", b"\n")
     git("apply", "--check", "-", data=patch)
     profile = json.loads(
         (ROOT / "docs/ops_metax_gemma4.json").read_text(encoding="utf-8")
     )
-    for op in ("cast", "routed_experts", "gelu_tanh_and_mul", "residual_add_scale"):
+    for op in (
+        "cast",
+        "clip",
+        "softplus",
+        "routed_experts",
+        "gelu_tanh_and_mul",
+        "residual_add_scale",
+    ):
         profile[op] = {"implementations": [0]}
     output.mkdir(parents=True, exist_ok=True)
     (output / "team-metax.patch").write_bytes(patch)
@@ -95,5 +111,15 @@ if __name__ == "__main__":
         action="store_true",
         help="Use the C550 BF16 router specialization for top-8 over 128 experts",
     )
+    parser.add_argument(
+        "--expert-parallel",
+        action="store_true",
+        help="Build the MetaX RoutedExperts interface with an optional expert_map",
+    )
     args = parser.parse_args()
-    prepare(args.ops_src, args.output, fast_router=args.fast_router)
+    prepare(
+        args.ops_src,
+        args.output,
+        fast_router=args.fast_router,
+        expert_parallel=args.expert_parallel,
+    )

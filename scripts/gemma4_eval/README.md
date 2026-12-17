@@ -23,7 +23,7 @@ options once when launching the suite.
 
 The team build pins InfiniLM `7bec0f6`, InfiniCore `05acd4d` and InfiniOps
 `fee8bdd` on `stable-infra`. It uses selected files from InfiniOps
-`dev-dwp` (`5b0886b`, routed experts and Cast) and `dev-gjl` (`adfd7b8`,
+`dev-dwp` (`5b0886b`, routed experts, Cast, Clip and Softplus) and `dev-gjl` (`adfd7b8`,
 gated activation). The local overlays register the MetaX implementation,
 keep layer scales on device and preserve BF16 rounding. Stage the sources
 outside the checkout so the submodule stays on the pinned commit.
@@ -32,7 +32,7 @@ outside the checkout so the submodule stays on the pinned commit.
 ROOT=$(pwd)
 OPS_SRC="$ROOT/third_party/InfiniCore/submodules/InfiniOps"
 git -C "$OPS_SRC" fetch origin dev-dwp dev-gjl
-python scripts/gemma4_eval/prepare_metax_ops.py --output build/team --fast-router
+python scripts/gemma4_eval/prepare_metax_ops.py --output build/team --fast-router --expert-parallel
 TEAM_SRC=$(mktemp -d)
 git -C "$OPS_SRC" -c core.autocrlf=false archive HEAD | tar -xf - -C "$TEAM_SRC"
 git -C "$TEAM_SRC" apply "$ROOT/build/team/team-metax.patch"
@@ -71,7 +71,7 @@ cmake --build build-metax --target ops -j8
 cmake --install build-metax --prefix "$PWD/build-metax/install/infini"
 export LD_LIBRARY_PATH="$PWD/build-metax/install/infini:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$PWD/build-metax/install:${PYTHONPATH:-}"
-python -m pytest --devices metax tests/test_{cast,gelu_tanh_and_mul,residual_add_scale,routed_experts,topk_softmax}.py
+python -m pytest --devices metax tests/test_{cast,clip,softplus,gelu_tanh_and_mul,residual_add_scale,routed_experts,topk_softmax}.py
 bash scripts/dev/test.sh metax --no-build --smoke
 cd "$ROOT"
 ```
@@ -85,6 +85,43 @@ Check measured input counts after applying the chat template.
 `performance --require-benchmark-lengths` fails on any measured length mismatch.
 Use `--require-token-match` for reference comparisons and
 `trace --require-clean-trace` separately from timing runs.
+
+### C550 expert parallelism on 26B-A4B
+
+The device calculation changes integrate InfiniLM dev-dwp `44f79f8` on top
+of dev-sangelege `86793bb`. Use the staged build above and rebuild InfiniLM
+against the matching installed headers and library. The preparation flag
+`--expert-parallel` adds the expert map argument to the MetaX RoutedExperts
+interface. Pass `None` for an unsharded bank in its Python binding. Omit
+that build flag to retain DWP's original interface. Keep separate prefixes
+for these two builds.
+
+Runtime EP is opt-in. With `--tp 2 --expert-parallel`, both ranks select
+eight global IDs, each rank holds 64 complete experts, and MCCL sums the
+local outputs. Attention and the shared MLP still use TP. The backend is
+`local_allreduce` and the EP group is the TP group. The static GEMM batch
+may include padding for remote experts. Output rounding and throughput
+can differ from TP. See the [operator contracts](../../docs/gemma4_operator_alignment.md).
+
+```bash
+EVAL=/data/eval_gemma4
+MODEL=/data/models/gemma-4-26B-A4B-it
+BENCH=scripts/gemma4_eval/run.py
+export GEMMA4_MEDIA_MANIFEST="$EVAL/assets/media_manifest.json"
+export GEMMA4_TEST_DEVICE=metax GEMMA4_TEST_EP=1 GEMMA4_26B_MODEL_DIR="$MODEL"
+python -m pytest -q test/models/gemma4/test_moe.py
+unset INFINILM_BENCH_TRACE INFINI_OPS_TRACE_CALLS
+python "$BENCH" performance --device metax --tp 2 --expert-parallel \
+    --eval-root "$EVAL" --model "$MODEL" --output results/26b-ep2-perf
+python "$BENCH" trace --device metax --tp 2 --expert-parallel \
+    --eval-root "$EVAL" --model "$MODEL" --trace-tokens 3 \
+    --require-clean-trace --output results/26b-ep2-trace
+python scripts/gemma4_eval/check_tp2_decode.py results/26b-ep2-trace/trace.log
+```
+
+Repeat with `--tp 1` and `--tp 2` without the runtime EP flag for controls.
+Use separate output directories for all runs. Run the communication check
+on dual-card traces only.
 
 ### Standalone control build
 
@@ -116,14 +153,14 @@ PYTHON
 Pass `-DINFINI_OPS_OPS="$OPS_PROFILE"` to the InfiniOps build and build
 InfiniLM with its installed headers and library. At runtime, use the same
 InfiniOps library. Check the trace for `RoutedExperts` and `GeluTanhAndMul`
-on MetaX. Building without the optional operator headers retains the
-original paths. Check that the selected runtime supplies the device enums
+on MetaX. This older control needs a working device Cast implementation
+for MoE and device Clip or Softplus for towers that use them. Missing
+required providers stop initialization. Use the team build for validation. Check that the selected runtime supplies the device enums
 and graph capture headers required by the operator and engine sources.
 
 For an independent Mars build, `--device mars` records `ht-smi`. This
-requires a Mars operator provider. Enable
-`INFINILM_ENABLE_MARS_ROUTED_EXPERTS` only with a provider that registers
-`RoutedExperts` for Mars. TP > 1 also needs a working communication backend.
+requires Mars providers for the operators used by the model, including
+`RoutedExperts` and `Cast` for MoE. TP > 1 also needs a working communication backend.
 Keep those measurements separate from C550 runs.
 
 ```bash

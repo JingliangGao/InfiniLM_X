@@ -236,6 +236,7 @@ def run_native(worker_args, modalities, workloads):
         worker_args.tp,
         worker_args.cache_len,
         pre_transpose=worker_args.pre_transpose,
+        expert_parallel=worker_args.expert_parallel,
         weight_load_mode=worker_args.weight_load_mode,
     )
     try:
@@ -284,6 +285,11 @@ def parse_args():
         "--device", default="metax", choices=["metax", "mars", "cuda", "cpu"]
     )
     parser.add_argument("--tp", type=int, default=1)
+    parser.add_argument(
+        "--expert-parallel",
+        action="store_true",
+        help="Place complete experts on the TP ranks with local_allreduce.",
+    )
     parser.add_argument("--cache-len", type=int, default=4096)
     parser.add_argument("--pre-transpose", action="store_true")
     parser.add_argument(
@@ -300,6 +306,8 @@ def parse_args():
     parser.add_argument("--require-token-match", action="store_true")
     parser.add_argument("--require-clean-trace", action="store_true")
     args = parser.parse_args()
+    if args.expert_parallel and (args.tp < 2 or args.device != "metax"):
+        parser.error("--expert-parallel requires --device metax and --tp >= 2")
     if args.require_benchmark_lengths and args.mode not in ("suite", "performance"):
         parser.error("--require-benchmark-lengths applies only to suite or performance")
     if args.mode == "compare" and not (args.capture_dir and args.reference_dir):
@@ -354,6 +362,8 @@ def model_command(args, mode, output):
             "--weight-load-mode",
             args.weight_load_mode,
         ]
+        if args.expert_parallel:
+            command.append("--expert-parallel")
         if args.pre_transpose:
             command.append("--pre-transpose")
     if mode in ("trace", "_trace_worker") and args.trace_tokens is not None:
@@ -470,6 +480,7 @@ def main():
     else:
         report["experiment"].update(
             tp=args.tp,
+            expert_parallel=args.expert_parallel,
             cache_len=args.cache_len,
             cache="static",
             pre_transpose=args.pre_transpose,

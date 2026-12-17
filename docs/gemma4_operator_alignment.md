@@ -35,7 +35,7 @@
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextAttention` (sliding / full / KV sharing / `k_eq_v`) | `gemma4_attention.cpp` (`Gemma4Attention::forward`) | `position_ids [1, S]`, `hidden_states [1, S, H]`, `vision_spans` | `[1, S, H]` (`cfg.dtype`) | `Gemm`, `RmsNorm`, `RotaryEmbedding`, `Copy`, `Tril`/`Triu`/`Fill`, `Softmax`。<br>非共享且非 `k_eq_v` 层融合 `qkv_proj_` 一次投影；`scaling=1.0`（Q/K 经 RMSNorm）；`is_kv_shared` 层复用最近同类型非共享层的 `kv_cache_vec`；当前要求 `STATIC_ATTN` 与 `batch_size == 1`。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextMLP` (`gelu_pytorch_tanh`) | `gemma4_text.cpp` (`Gemma4MLP::forward`) | `hidden_states [B, S, H]` | `[B, S, H]` (`cfg.dtype`) | `Gemm`, `Gelu("tanh")`, `Mul`。融合 `gate_up_proj_` 单次投影，`use_double_wide_mlp && is_kv_shared` 时自动将中间维度翻倍；支持 `TP>=1` 列/行切分。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextRouter` (`enable_moe_block`) | `gemma4_moe.cpp` (`Gemma4TextRouter::forward`) | `hidden_states_2d [N, H]` | `topk_weights [N*K] (fp32)`, `topk_indices [N*K] (int32)` | `RmsNorm` (unscaled) -> `Mul` (`scale * H^-0.5`) -> `Gemm` (`proj`) -> `TopkSoftmax` (renormalize=true) -> `Embedding` + `Mul` (GPU 侧施加 `per_expert_scale`)。MetaX BF16 设备分发构建直接传递设备侧专家编号和权重。 |
-| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextExperts` (`128 experts, top-8`) | `gemma4_moe.cpp` (`Gemma4TextExperts::forward`) | `hidden_states_2d [N, H]`, `routing` | `[N, H]` (`cfg.dtype`) | `RoutedExperts` 在设备端选择专家权重，保留 `Gelu(tanh) × up`。预填充在设备端分桶，解码直接按专家编号构造权重指针。最终沿 Top-K 顺序以 FP32 加权累加并转回 BF16。未应用 InfiniOps 补丁的构建沿用原路径。 |
+| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextExperts` (`128 experts, top-8`) | `gemma4_moe.cpp` (`Gemma4TextExperts::forward`) | `hidden_states_2d [N, H]`, `routing` | `[N, H]` (`cfg.dtype`) | `RoutedExperts` 在设备端选择专家权重，保留 `Gelu(tanh) × up`。预填充在设备端分桶，解码直接按专家编号构造权重指针。最终沿 Top-K 顺序以 FP32 加权累加并转回 BF16。缺少设备端 `Cast` 或 `RoutedExperts` 时拒绝构造 MoE。 |
 
 ### 2.2 视觉编码器（Vision Encoder & Projection）
 
@@ -43,7 +43,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4VisionPatchEmbedder` | `gemma4_vision.cpp` (`Gemma4VisionPatchEmbedder::forward`) | `pixel_values [N_p, 3*P*P]`, `pos_x [N_p]`, `pos_y [N_p]` | `[N_p, H_v]` (`vcfg.dtype`) | `Mul`/`Add` (`2*x - 1`), `Gemm` (`input_proj`), `Embedding` (2D `position_embedding_table`), `Add`。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4VisionRotaryEmbedding` | `gemma4_vision.cpp` (`Gemma4VisionRotaryCache::apply_2d_inplace`) | `q/k [N_p, n_h, D_v]`, `pos_x`, `pos_y` | 就地 2D 旋转 | 两次调用 `RotaryEmbedding` 分别旋转前 `D_v/2`（x 维）与后 `D_v/2`（y 维），`max_pos=1024`。 |
-| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4ClippableLinear` | `gemma4_vision.cpp` (`Gemma4ClippableLinear::forward`) | `hidden_states [..., D_in]` | `[..., D_out]` | `Gemm`, `Relu`, `Add`, `Mul`。用 GPU 残差形式 `x - relu(x - hi) + relu(lo - x)` 保持 BF16 在 `[lo, hi]` 区间零精度损失。 |
+| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4ClippableLinear` | `gemma4_vision.cpp` (`Gemma4ClippableLinear::forward`) | `hidden_states [..., D_in]` | `[..., D_out]` | `Gemm`，启用 `use_clipped_linears` 时在投影前后使用设备端 `Clip`，上下限来自各自的单元素权重。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4VisionAttention` / `Gemma4VisionMLP` / `Gemma4VisionPooler` | `gemma4_vision.cpp` (`Gemma4VisionModel::forward`) | `pixel_values`, `image_position_ids [N_p, 2]`, `patch_h`, `patch_w` | `[N_soft, H_v]` | `Gemm`, `RmsNorm`, `Softmax`, `Gelu("tanh")`, `Mul`, `Add`。池化采用均值权重 `Gemm` + `sqrt(H_v)` 缩放；`standardize=true` 时应用 `std_bias`/`std_scale`。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4MultimodalEmbedder` | `gemma4_vision.cpp` (`Gemma4MultimodalEmbedder::forward`) | `inputs_embeds [N_soft, H_mm]` | `[N_soft, H_text]` | unscaled `RmsNorm` + 无 bias `Gemm`（`embed_vision` / `embed_audio` 共用）。 |
 
@@ -64,7 +64,9 @@
 - `RoutedExperts` 按 token 与 top-k 专家的分配记录并行计数和分配槽位，按逆映射取回结果，保持每个 token 的 top-k 求和顺序。权重切片复制时合并连续的尾部维度。
 - 视觉塔保持各卡复制。关闭 `use_clipped_linears` 时，Q、K、V 的原始权重键分别写入一个融合投影的三个切片。开启裁剪时，三路投影需保留各自的输入和输出范围。两条路径均由 RMSNorm 输出连续的 `[heads, tokens, head_dim]`，二维 RoPE 通过转置视图原地更新 Q、K。
 - 音频局部注意力的多块 K、V 窗口共用补零后的存储。用 `as_strided` 按块步长构造重叠视图，只读访问，并在批量矩阵乘法前一次性整理为连续布局。单块输入直接按头写入补零后的窗口。
-- 26B-A4B 的专家采用张量并行（TP）。设中间维为 `I`，TP 数为 `P`，要求 `I % P == 0`。当 `P > 1` 时，加载器把 `gate_up_proj` 视为 `[E, 2, I, H]`，与 `down_proj [E, H, I]` 沿同一中间维切分。每卡保留全部专家和路由，计算本地 top-k 加权和，再在专家输出 RMSNorm 前执行一次求和归约。单卡保持原始权重布局。该模型暂不支持专家并行（EP）。
+- 26B-A4B 的专家默认采用张量并行（TP）。设中间维为 `I`，TP 数为 `P`，要求 `I % P == 0`。当 `P > 1` 时，加载器把 `gate_up_proj` 视为 `[E, 2, I, H]`，与 `down_proj [E, H, I]` 沿同一中间维切分。每卡保留全部专家和路由，计算本地 top-k 加权和，再在专家输出 RMSNorm 前执行一次求和归约。单卡保持原始权重布局。
+- 通过 `moe_ep_backend="local_allreduce"` 和 `moe_ep_size=tensor_parallel_size=2` 启用 MetaX 专家并行。每层的 gate/up 和 down 沿专家轴切分。第 0 卡持有 0–63 号专家，第 1 卡持有 64–127 号专家。每卡仍对全部 128 个专家选 Top‑8，每个本地专家保留 704 维宽度。专家映射是初始化时下发的固定元数据，运行时的路由编号、分数和中间张量留在设备上。
+- 同一 TP 组内复制输入，设备端将远端专家贡献记为零。局部结果在 RMSNorm 前通过 MCCL AllReduce 求和，单 token 解码继续合并共享 MLP 和专家输出的通信。该实现没有跨组 AllToAll。固定批次的矩阵乘仍可能计算填充槽，不能以专家数减半推断耗时减半。
 
 ### 2.5 C550 上的 26B 路由与残差
 
@@ -74,13 +76,16 @@
 
 ### 2.6 方向 4、5 接口对照
 
-参考 Transformers 5.24.1 的 `src/transformers/models/gemma4/modeling_gemma4.py`。下表列出本次实际使用的数据类型。T 表示 token 数，H 为 2816，E 为 128，K 为 8，I 为单卡专家中间维 704 或 TP2 每卡 352。算子文件均相对 InfiniOps 根目录。
+参考 Transformers 5.24.1 的 `src/transformers/models/gemma4/modeling_gemma4.py`。下表列出本次实际使用的数据类型。T 表示 token 数，H 为 2816，E 为 128，K 为 8，I 为单卡专家中间维 704、TP2 每卡 352 或 EP2 每卡 704。算子文件均相对 InfiniOps 根目录。
 
 | 算子及文件 | Transformers 参考类和方法 | 输入与属性 | 输出 | 语义说明 |
 |---|---|---|---|---|
 | `Cast`，`src/native/cuda/metax/ops/cast/kernel.h` | `Gemma4TextRouter.forward` | 专家缩放向量 [E] BF16 | [E] FP32 | 权重加载时一次转换。路由分数在选择后乘以专家缩放系数。 |
 | `TopkSoftmax`，`src/native/cuda/metax/ops/topk_softmax/kernel.h` | `Gemma4TextRouter.forward` | [T,E] BF16 logits，无 bias 与 padding，renormalize 打开 | [T,K] FP32 权重、INT32 编号和槽位 | 先按完整专家轴做 softmax，再选择、归一化。同分优先小编号，与 PyTorch topk 的并列顺序可能不同。槽位是额外的调度信息。 |
-| `RoutedExperts`，`src/base/routed_experts.h` | `Gemma4TextExperts.forward` | 输入 [T,H]、gate/up [E,2I,H]、down [E,H,I] 均为 BF16，分数 [T,K] FP32、编号 [T,K] INT32，激活 gelu_tanh | [T,H] BF16 | 每卡保留全部专家，用局部宽度计算后按 top-k 顺序累加。TP2 跨卡求和，舍入顺序可能与参考实现不同。 |
+| `RoutedExperts`，`src/base/routed_experts.h` | `Gemma4TextExperts.forward` | 输入 [T,H]、gate/up [E,2I,H]、down [E,H,I] 均为 BF16，分数 [T,K] FP32、编号 [T,K] INT32，激活 gelu_tanh | [T,H] BF16 | 默认 TP 每卡保留全部专家，用局部宽度计算后按 top-k 顺序累加。TP2 跨卡求和，舍入顺序可能与参考实现不同。 |
+| `RoutedExperts` 的 EP 参数，`src/base/routed_experts.h` | `Gemma4TextExperts.forward`，映射约定参考 vLLM `vllm/model_executor/layers/fused_moe/fused_moe.py` 的 `fused_experts` | 同上，专家权重仅有本地 64 行，附加全局到本地的 `expert_map [128]` INT32 | 本地部分和 [T,H] BF16 | `-1` 表示远端，不重新归一化分数。映射为空时采用原编号。FP32 局部累加后转 BF16 再归约，生成序列可能有差异。 |
+| `Clip`，`src/base/clip.h` | `Gemma4ClippableLinear.forward` | 输入或输出 [..., D] BF16，min、max 均为 [1] BF16 | [..., D] BF16 | 使用设备端张量边界，关闭裁剪时不调用。 |
+| `Softplus`，`src/base/softplus.h` | `Gemma4AudioAttention.forward` | 由 per_dim_scale 转换的 [head_dim] FP32，beta=1、threshold=20 | [head_dim] FP32 | 加载后预计算，乘 Q 缩放因子，再转回模型类型。26B-A4B 无音频塔，音频用 E2B 回归。 |
 | `GeluTanhAndMul`，`src/base/gelu_tanh_and_mul.h` | `Gemma4TextMLP.forward`、`Gemma4VisionMLP.forward` | 最后一维按 gate、up 拼接的 [...,2D] BF16 | [...,D] BF16 | GELU 使用 tanh 近似，乘法前按 BF16 舍入。视觉裁剪分支维持原独立投影。 |
 | `ResidualAddScale`，`src/base/residual_add_scale.h` | `Gemma4TextDecoderLayer.forward` | 连续 input、residual 同形 [...,H] BF16 与单元素 BF16 scale | 原位更新 [...,H] BF16 residual | 加和先舍入再乘系数。仅在 MoE 且无逐层输入时使用，保持残差分支顺序。 |
 | `TopkSoftmax` 与 `Embedding`，`src/base/topk_softmax.h` 和 `src/base/embedding.h` | `Gemma4TextRouter.forward` | [T,128] BF16 路由分数和 [128,1] FP32 缩放表 | 权重及缩放各 [T,8] FP32，编号和槽位各 [T,8] INT32 | MetaX 的 128 专家 Top-8 路由同类型输出分别使用一个 [2T,8] 分配中的两段，缩放查表时视为 [8T,1]。保留数值计算顺序。 |

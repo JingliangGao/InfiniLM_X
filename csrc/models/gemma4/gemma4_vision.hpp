@@ -13,7 +13,7 @@ namespace infinilm::models::gemma4 {
 
 /// Linear projection with optional learned activation clipping bounds
 /// (`transformers.models.gemma4.modeling_gemma4.Gemma4ClippableLinear`), executed
-/// entirely on the target device via native Add/Mul/Relu ops.
+/// entirely on the target device via the native `Clip` operator.
 class Gemma4ClippableLinear : public infinilm::weights::ModelWeights {
 public:
     Gemma4ClippableLinear(infinilm::runtime::Runtime &runtime,
@@ -22,29 +22,17 @@ public:
                           bool use_clipped_linears,
                           infinilm::runtime::DataType dtype);
 
-    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
-
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
 private:
     bool use_clipped_linears_{false};
-    infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> linear_;
 
     infinilm::weights::Weight input_min_;
     infinilm::weights::Weight input_max_;
     infinilm::weights::Weight output_min_;
     infinilm::weights::Weight output_max_;
-
-    bool has_in_min_{false};
-    bool has_in_max_{false};
-    bool has_out_min_{false};
-    bool has_out_max_{false};
-    infinilm::runtime::Tensor in_min_t_;
-    infinilm::runtime::Tensor neg_in_max_t_;
-    infinilm::runtime::Tensor out_min_t_;
-    infinilm::runtime::Tensor neg_out_max_t_;
 };
 
 /// Parameter-free RMSNorm followed by linear projection into text hidden space

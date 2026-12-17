@@ -125,8 +125,10 @@ def test_gemma4_26b_moe_config_contract():
     assert text_cfg.get("hidden_size_per_layer_input", 0) == 0
 
 
-@pytest.mark.parametrize("tp_size", [1, 2])
-def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback(tp_size):
+@pytest.mark.parametrize(
+    "tp_size,ep", [(1, False), (2, False), (2, True)], ids=["tp1", "tp2", "ep2"]
+)
+def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback(tp_size, ep):
     model_dir = _model_dir()
     manifest_path = Path(os.environ.get("GEMMA4_MEDIA_MANIFEST", DEFAULT_MANIFEST))
     if (
@@ -140,6 +142,10 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback(tp_size):
     device = os.environ.get("GEMMA4_TEST_DEVICE", "metax")
     if device not in {"metax", "mars"}:
         raise ValueError("GEMMA4_TEST_DEVICE must be metax or mars")
+    if ep and (device != "metax" or os.environ.get("GEMMA4_TEST_EP") != "1"):
+        pytest.skip("Set GEMMA4_TEST_EP=1 with the MetaX expert_map operator build")
+    backend = "local_allreduce" if ep else "disabled"
+    ep_size = tp_size if ep else 1
     if _core.get_device_count(device) < tp_size:
         pytest.skip(f"Gemma4 TP={tp_size} requires {tp_size} {device} devices")
 
@@ -147,6 +153,8 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback(tp_size):
         model_path=str(model_dir),
         device=device,
         tensor_parallel_size=tp_size,
+        moe_ep_backend=backend,
+        moe_ep_size=ep_size,
         cache_type="static",
         max_batch_size=1,
         max_cache_len=4096,
@@ -155,6 +163,22 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback(tp_size):
         top_k=1,
     )
     try:
+        if ep:
+            # Check the actual per-rank banks in every layer, without reading
+            # device data. A silently disabled EP backend would have 128 x 352.
+            states = llm.engine.model_runner.model_engine.state_dict()
+            assert len(states) == tp_size
+            for state in states:
+                for layer in range(30):
+                    prefix = f"model.language_model.layers.{layer}.experts."
+                    assert tuple(state[prefix + "gate_up_proj"].shape) == (
+                        64,
+                        2,
+                        704,
+                        2816,
+                    )
+                    assert tuple(state[prefix + "down_proj"].shape) == (64, 2816, 704)
+            del states, state
         out_text = llm.chat(
             messages=[
                 [
@@ -205,7 +229,7 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback(tp_size):
     probe = f"""
 import json
 from infinilm.llm.llm import LLM, SamplingParams
-llm = LLM(model_path={str(model_dir)!r}, device={device!r}, tensor_parallel_size={tp_size}, cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
+llm = LLM(model_path={str(model_dir)!r}, device={device!r}, tensor_parallel_size={tp_size}, moe_ep_backend={backend!r}, moe_ep_size={ep_size}, cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
 try:
     out = llm.chat(messages=[[{{"role": "user", "content": "1 + 1 ="}}]], sampling_params=SamplingParams(max_tokens=4, temperature=0.0, top_k=1), use_tqdm=False)
     print("PROBE_TEXT:", repr(out[0].outputs[0].text.strip()))
