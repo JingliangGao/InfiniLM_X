@@ -104,6 +104,12 @@ private:
     mutable DecodeScratchBuffer attn_weight_buf_;
     mutable DecodeScratchBuffer attn_out_buf_;
     mutable DecodeScratchBuffer o_proj_buf_;
+
+    // Cached causal/sliding prefill mask (reused across prefill steps with the
+    // same shape and layer geometry).
+    mutable infinilm::runtime::Tensor prefill_mask_;
+    mutable size_t prefill_mask_seq_len_{0};
+    mutable size_t prefill_mask_kv_len_{0};
 };
 
 } // namespace infinilm::models::gemma4

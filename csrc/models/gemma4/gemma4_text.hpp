@@ -70,15 +70,21 @@ public:
         const Gemma4RotaryCache &rope_cache,
         infinilm::global_state::ForwardContext &forward_context,
         const std::vector<std::pair<size_t, size_t>> &vision_spans = {},
-        double residual_scale = 1.0) const;
+        double residual_scale = 1.0,
+        const infinilm::layers::RMSNorm *deferred_input_norm = nullptr) const;
 
     double layer_scalar() const { return layer_scalar_val_; }
+
+    const std::shared_ptr<infinilm::layers::RMSNorm> &post_per_layer_input_norm() const {
+        return post_per_layer_input_norm_;
+    }
 
 private:
     size_t layer_idx_{0};
     size_t hidden_size_{0};
     size_t ple_dim_{0};
     bool enable_moe_block_{false};
+    double rms_norm_eps_{1e-6};
     double layer_scalar_val_{1.0};
 
     std::shared_ptr<Gemma4Attention> self_attn_;
@@ -103,7 +109,6 @@ private:
     mutable DecodeScratchBuffer post_attn_norm_buf_;
     mutable DecodeScratchBuffer ple_gate_buf_;
     mutable DecodeScratchBuffer ple_proj_buf_;
-    mutable DecodeScratchBuffer ple_post_norm_buf_;
 };
 
 class Gemma4TextModel : public infinilm::weights::ModelWeights {

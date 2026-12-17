@@ -428,6 +428,21 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto k_active = k_cache_layer->narrow({{2, kv_start, kv_len}});
     auto v_active = v_cache_layer->narrow({{2, kv_start, kv_len}});
 
+    // Fused single-token decode attention (QK^T + Softmax + PV) on CPU/NVIDIA.
+    if (decode_single && fused_preprocess && kv_len <= 4096) {
+        auto q_2d = q_reshaped->view({num_heads_, head_dim_});
+        auto k_3d = k_active->squeeze(0);
+        auto v_3d = v_active->squeeze(0);
+        auto attn_out_2d = attn_out_buf_.view(runtime, {num_heads_, head_dim_}, q_2d->dtype());
+        infinilm::execution::submit<infini::ops::FusedDecodeAttention>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::FusedDecodeAttention::DefaultConfig(dev_type),
+            q_2d, k_3d, v_3d, 1.0f, attn_out_2d);
+        INFINILM_TRACE_OP(FusedDecodeAttention, attn_out_2d);
+        auto out_reshaped = attn_out_2d->view({batch_size, 1, num_heads_ * head_dim_});
+        return linear_forward_reuse(*o_proj_, runtime, out_reshaped, o_proj_buf_, true);
+    }
+
     // 5. QK^T with Gemma 4 scaling = 1.0f
     const size_t ngroup = num_heads_ / num_kv_heads_;
     // Zero-copy view for single-token decode (seq_len == 1): [B, 1, H, D] has identical layout to [B, H, 1, D]
@@ -467,40 +482,53 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         const auto cols = static_cast<int64_t>(kv_len);
         const int64_t diag_hi = cols - rows;
 
-        auto mask = infinilm::runtime::Tensor::empty(runtime, {seq_len, kv_len}, attn_softmax->dtype());
-        infinilm::execution::submit<infini::ops::Fill>(
-            runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-            mask, -std::numeric_limits<double>::infinity(), mask);
-        infinilm::execution::submit<infini::ops::Triu>(
-            runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
-            mask, diag_hi + 1, mask);
-
         if (!is_sliding_ || vision_spans.empty()) {
-            infinilm::execution::submit<infini::ops::Tril>(
-                runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
-                attn_softmax, diag_hi, attn_softmax);
+            // Cache the causal (+sliding) mask across prefill calls.
+            const bool cache_valid =
+                prefill_mask_
+                && prefill_mask_seq_len_ == seq_len
+                && prefill_mask_kv_len_ == kv_len
+                && prefill_mask_->dtype() == attn_softmax->dtype();
+            if (!cache_valid) {
+                auto mask = infinilm::runtime::Tensor::empty(
+                    runtime, {seq_len, kv_len}, attn_softmax->dtype());
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                    mask, -std::numeric_limits<double>::infinity(), mask);
+                infinilm::execution::submit<infini::ops::Triu>(
+                    runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
+                    mask, diag_hi + 1, mask);
+                if (is_sliding_ && sliding_window_ > 0) {
+                    const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
+                    if (diag_low >= -rows + 1) {
+                        auto low_mask = infinilm::runtime::Tensor::empty(
+                            runtime, {seq_len, kv_len}, attn_softmax->dtype());
+                        infinilm::execution::submit<infini::ops::Fill>(
+                            runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                            low_mask, -std::numeric_limits<double>::infinity(), low_mask);
+                        infinilm::execution::submit<infini::ops::Tril>(
+                            runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
+                            low_mask, diag_low, low_mask);
+                        infinilm::execution::submit<infini::ops::Add>(
+                            runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
+                            mask, low_mask, mask);
+                    }
+                }
+                prefill_mask_ = mask;
+                prefill_mask_seq_len_ = seq_len;
+                prefill_mask_kv_len_ = kv_len;
+            }
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                attn_softmax, mask, attn_softmax);
-
-            if (is_sliding_ && sliding_window_ > 0) {
-                const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
-                if (diag_low >= -rows + 1) {
-                    infinilm::execution::submit<infini::ops::Triu>(
-                        runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
-                        attn_softmax, diag_low + 1, attn_softmax);
-                    infinilm::execution::submit<infini::ops::Fill>(
-                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-                        mask, -std::numeric_limits<double>::infinity(), mask);
-                    infinilm::execution::submit<infini::ops::Tril>(
-                        runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
-                        mask, diag_low, mask);
-                    infinilm::execution::submit<infini::ops::Add>(
-                        runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                        attn_softmax, mask, attn_softmax);
-                }
-            }
+                attn_softmax, prefill_mask_, attn_softmax);
         } else {
+            auto mask = infinilm::runtime::Tensor::empty(runtime, {seq_len, kv_len}, attn_softmax->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                mask, -std::numeric_limits<double>::infinity(), mask);
+            infinilm::execution::submit<infini::ops::Triu>(
+                runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
+                mask, diag_hi + 1, mask);
             // Apply the vision overlay before intersecting it with the sliding window.
             for (const auto &span : vision_spans) {
                 if (span.second > span.first && span.second <= seq_len && cache_pos + span.second <= kv_len) {
