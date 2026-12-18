@@ -1,12 +1,50 @@
 """Execute benchmark cases through the normal InfiniLM and Transformers entry points."""
 
 import ctypes
+import os
+import shutil
+import socket
 import subprocess
+import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from unittest.mock import patch
 
 from workloads import metrics
+
+
+def _gpu_devices_by_memory():
+    try:
+        output = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    devices = []
+    for line in output.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) == 3 and parts[0].isdigit():
+            try:
+                devices.append((int(parts[0]), parts[1], float(parts[2])))
+            except ValueError:
+                continue
+    devices.sort(key=lambda item: (-item[2], item[0]))
+    return devices
+
+
+def _free_tcp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class NativeRunner:
@@ -19,11 +57,73 @@ class NativeRunner:
         *,
         pre_transpose=False,
         weight_load_mode="async",
+        pp=1,
     ):
+        self.pp = pp
+        self._workers = []
+        self._worker_dir = None
+        self._master_port = None
+        start = time.perf_counter()
+        if pp > 1:
+            if tp != 1:
+                raise ValueError("pipeline parallel requires tensor parallel size 1")
+            if device != "cuda":
+                raise ValueError("pipeline worker launch currently supports only cuda")
+            devices = _gpu_devices_by_memory()
+            if len(devices) < pp:
+                raise RuntimeError(
+                    f"pipeline parallel requires {pp} GPUs, found {len(devices)}"
+                )
+            gpu_ids = [item[0] for item in devices[:pp]]
+            os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_ids[0])
+            self._master_port = _free_tcp_port()
+            self._worker_dir = tempfile.mkdtemp(prefix="gemma4_eval_pp_")
+            for stage in range(1, pp):
+                command = [
+                    sys.executable,
+                    "-m",
+                    "infinilm.server.pipeline_worker",
+                    "--model",
+                    str(model),
+                    "--device",
+                    device,
+                    "--dtype",
+                    "bfloat16",
+                    "--tp",
+                    str(tp),
+                    "--pp",
+                    str(pp),
+                    "--pp-stage",
+                    str(stage),
+                    "--master-addr",
+                    "127.0.0.1",
+                    "--master-port",
+                    str(self._master_port),
+                    "--attn",
+                    "default",
+                    "--max-cache-len",
+                    str(cache_len),
+                    "--disable-prefix-caching",
+                ]
+                if pre_transpose:
+                    command.append("--pre-transpose")
+                command += ["--weight-load-mode", weight_load_mode]
+                env = os.environ.copy()
+                env["CUDA_VISIBLE_DEVICES"] = str(gpu_ids[stage])
+                env["PYTHONUNBUFFERED"] = "1"
+                log_path = os.path.join(self._worker_dir, f"stage{stage}.log")
+                log_handle = open(log_path, "w", encoding="utf-8")
+                process = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                )
+                self._workers.append((stage, process, log_handle, log_path))
+
         from infinilm.llm.llm import LLM
 
-        start = time.perf_counter()
-        self.llm = LLM(
+        kwargs = dict(
             model_path=str(model),
             device=device,
             dtype="bfloat16",
@@ -37,14 +137,58 @@ class NativeRunner:
             enable_graph=False,
             enable_prefix_caching=False,
         )
+        if pp > 1:
+            kwargs.update(
+                pipeline_parallel_size=pp,
+                pipeline_parallel_stage=0,
+                master_addr="127.0.0.1",
+                master_port=self._master_port,
+            )
+        try:
+            self.llm = LLM(**kwargs)
+        except BaseException:
+            self._stop_workers(dump=True)
+            raise
         self.load_ms = (time.perf_counter() - start) * 1000
+
+    def _stop_workers(self, dump=False):
+        if dump and self._worker_dir:
+            for stage, _, _, log_path in self._workers:
+                print(f"===== pipeline stage {stage} log =====", file=sys.stderr)
+                try:
+                    with open(log_path, encoding="utf-8", errors="replace") as handle:
+                        print("".join(handle.readlines()[-80:]), file=sys.stderr)
+                except OSError:
+                    pass
+        for _, process, _, _ in self._workers:
+            if process.poll() is None:
+                process.terminate()
+        for _, process, log_handle, _ in self._workers:
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+            log_handle.close()
+        self._workers = []
+        if self._worker_dir:
+            shutil.rmtree(self._worker_dir, ignore_errors=True)
+            self._worker_dir = None
 
     @property
     def tokenizer(self):
         return self.llm.engine.tokenizer
 
     def close(self):
-        self.llm.close()
+        first_error = None
+        try:
+            self.llm.close()
+        except BaseException as error:
+            first_error = error
+        finally:
+            self._stop_workers()
+        if first_error is not None:
+            raise first_error
 
     def run(self, case, max_tokens, ignore_eos, *, capture_logits=False, measure=False):
         from infinilm.llm.sampling_params import SamplingParams

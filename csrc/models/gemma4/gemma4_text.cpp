@@ -1,15 +1,43 @@
 #include "gemma4_text.hpp"
 
+#include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "runtime/runtime.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
 namespace infinilm::models::gemma4 {
 namespace {
+
+std::pair<size_t, size_t> gemma4_pipeline_layer_range(size_t num_layers, size_t pp_size, size_t pp_stage) {
+    if (pp_size == 0 || pp_stage >= pp_size) {
+        throw std::invalid_argument("Gemma4 invalid pipeline parallel rank");
+    }
+    if (pp_size == 1) {
+        return {0, num_layers};
+    }
+    std::vector<size_t> counts(pp_size, num_layers / pp_size);
+    for (size_t i = 0; i < num_layers % pp_size; ++i) {
+        ++counts[i];
+    }
+    // Stage 0 holds embedding (+vision/audio) on the largest card and the last
+    // stage holds embedding for the tied LM head on a smaller card; shift two
+    // layers from the last stage to stage 0 to balance device memory.
+    if (counts.back() > 3) {
+        counts.front() += 2;
+        counts.back() -= 2;
+    }
+    size_t begin = 0;
+    for (size_t stage = 0; stage < pp_stage; ++stage) {
+        begin += counts[stage];
+    }
+    return {begin, begin + counts[pp_stage]};
+}
 
 infinilm::runtime::Tensor gpu_add(infinilm::runtime::Runtime &runtime,
                                   const infinilm::runtime::Tensor &a,
@@ -506,14 +534,33 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
                                  const infinilm::engine::distributed::RankInfo &rank_info,
                                  infinilm::backends::AttentionBackend attention_backend)
     : cfg_(cfg) {
-    if (rank_info.pp_size != 1 || rank_info.tp_size <= 0
+    if (rank_info.pp_size <= 0 || rank_info.pp_stage < 0
+        || rank_info.pp_stage >= rank_info.pp_size
+        || rank_info.tp_size <= 0
         || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
-        || (rank_info.tp_size > 1 && !rank_info.comm)) {
+        || (rank_info.tp_size > 1 && !rank_info.comm)
+        || (rank_info.pp_size > 1 && !rank_info.world_comm)) {
         throw std::invalid_argument("Gemma4TextModel invalid distributed rank configuration");
+    }
+    pp_size_ = static_cast<size_t>(rank_info.pp_size);
+    pp_stage_ = static_cast<size_t>(rank_info.pp_stage);
+    tp_size_ = static_cast<size_t>(rank_info.tp_size);
+    tp_rank_ = static_cast<size_t>(rank_info.tp_rank);
+    world_comm_ = rank_info.world_comm;
+    device_ = runtime.device();
+    if (pp_size_ > 1 && (tp_size_ != 1 || cfg_.hidden_size_per_layer_input > 0
+                         || cfg_.num_kv_shared_layers > 0 || cfg_.enable_moe_block)) {
+        throw std::invalid_argument(
+            "Gemma4 pipeline parallel requires tp_size == 1, no PLE, no KV sharing and no MoE block");
     }
     if (cfg_.enable_moe_block && rank_info.tp_size != 1) {
         throw std::invalid_argument("Gemma4 MoE currently requires tp_size == 1");
     }
+    const auto layer_range = gemma4_pipeline_layer_range(
+        cfg_.num_hidden_layers, pp_size_, pp_stage_);
+    local_layer_begin_ = layer_range.first;
+    local_layer_end_ = layer_range.second;
+
     embed_scale_ = round_to_dtype(std::sqrt(static_cast<double>(cfg_.hidden_size)), cfg_.dtype);
     if (cfg_.hidden_size_per_layer_input > 0) {
         ple_embed_scale_ = round_to_dtype(
@@ -522,22 +569,26 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
         ple_input_scale_ = 1.0 / std::sqrt(2.0);
     }
 
-    embed_tokens_ = this->bind_child(
-        "embed_tokens",
-        std::make_shared<infinilm::layers::Embedding>(
-            runtime, cfg_.vocab_size, cfg_.hidden_size, cfg_.pad_token_id, cfg_.dtype));
+    if (is_first_pp_stage() || (is_last_pp_stage() && cfg_.tie_word_embeddings)) {
+        embed_tokens_ = this->bind_child(
+            "embed_tokens",
+            std::make_shared<infinilm::layers::Embedding>(
+                runtime, cfg_.vocab_size, cfg_.hidden_size, cfg_.pad_token_id, cfg_.dtype));
+    }
 
-    layers_.reserve(cfg_.num_hidden_layers);
-    for (size_t i = 0; i < cfg_.num_hidden_layers; ++i) {
+    layers_.reserve(local_layer_end_ - local_layer_begin_);
+    for (size_t i = local_layer_begin_; i < local_layer_end_; ++i) {
         layers_.push_back(this->bind_child(
             "layers." + std::to_string(i),
             std::make_shared<Gemma4DecoderLayer>(runtime, cfg_, i, rank_info, attention_backend)));
     }
 
-    norm_ = this->bind_child(
-        "norm",
-        std::make_shared<infinilm::layers::RMSNorm>(
-            runtime, cfg_.hidden_size, cfg_.rms_norm_eps, cfg_.dtype));
+    if (is_last_pp_stage()) {
+        norm_ = this->bind_child(
+            "norm",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, cfg_.hidden_size, cfg_.rms_norm_eps, cfg_.dtype));
+    }
 
     if (cfg_.hidden_size_per_layer_input > 0) {
         const size_t ple_total_dim = cfg_.num_hidden_layers * cfg_.hidden_size_per_layer_input;
@@ -555,14 +606,71 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
                 runtime, cfg_.hidden_size_per_layer_input, cfg_.rms_norm_eps, cfg_.dtype));
     }
 
-    rope_sliding_ = std::make_shared<Gemma4RotaryCache>(
-        runtime, cfg_.head_dim, cfg_.max_position_embeddings,
-        cfg_.sliding_rope.theta, cfg_.sliding_rope.rope_type,
-        cfg_.sliding_rope.partial_rotary_factor, cfg_.sliding_rope.factor, cfg_.dtype);
-    rope_full_ = std::make_shared<Gemma4RotaryCache>(
-        runtime, cfg_.global_head_dim, cfg_.max_position_embeddings,
-        cfg_.full_rope.theta, cfg_.full_rope.rope_type,
-        cfg_.full_rope.partial_rotary_factor, cfg_.full_rope.factor, cfg_.dtype);
+    bool needs_sliding_rope = false;
+    bool needs_full_rope = false;
+    for (size_t i = local_layer_begin_; i < local_layer_end_; ++i) {
+        if (cfg_.is_sliding(i)) {
+            needs_sliding_rope = true;
+        } else {
+            needs_full_rope = true;
+        }
+    }
+    if (needs_sliding_rope) {
+        rope_sliding_ = std::make_shared<Gemma4RotaryCache>(
+            runtime, cfg_.head_dim, cfg_.max_position_embeddings,
+            cfg_.sliding_rope.theta, cfg_.sliding_rope.rope_type,
+            cfg_.sliding_rope.partial_rotary_factor, cfg_.sliding_rope.factor, cfg_.dtype);
+    }
+    if (needs_full_rope) {
+        rope_full_ = std::make_shared<Gemma4RotaryCache>(
+            runtime, cfg_.global_head_dim, cfg_.max_position_embeddings,
+            cfg_.full_rope.theta, cfg_.full_rope.rope_type,
+            cfg_.full_rope.partial_rotary_factor, cfg_.full_rope.factor, cfg_.dtype);
+    }
+
+    if (pp_size_ > 1 && !is_first_pp_stage() && local_layer_begin_ > 0) {
+        has_prev_boundary_scalar_ = true;
+        prev_boundary_scalar_ = infinilm::weights::Weight(runtime, {1}, cfg_.dtype);
+        this->bind_weight("layers." + std::to_string(local_layer_begin_ - 1) + ".layer_scalar",
+                          prev_boundary_scalar_);
+    }
+}
+
+void Gemma4TextModel::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool) {
+    if (!has_prev_boundary_scalar_) {
+        return;
+    }
+    const auto t = prev_boundary_scalar_.tensor();
+    if (!t || t->numel() != 1) {
+        return;
+    }
+    runtime.syncStream();
+    const auto dt = t->dtype();
+    if (dt == infinilm::runtime::DataType::kFloat32) {
+        float val = 1.0f;
+        if (t->device().type() == infinilm::runtime::Device::Type::kCpu) {
+            std::memcpy(&val, t->data(), sizeof(val));
+        } else {
+            runtime.memcpyD2H(&val, t->data(), sizeof(val));
+        }
+        prev_boundary_scalar_val_ = static_cast<double>(val);
+    } else if (dt == infinilm::runtime::DataType::kBFloat16) {
+        uint16_t bits = 0;
+        if (t->device().type() == infinilm::runtime::Device::Type::kCpu) {
+            std::memcpy(&bits, t->data(), sizeof(bits));
+        } else {
+            runtime.memcpyD2H(&bits, t->data(), sizeof(bits));
+        }
+        prev_boundary_scalar_val_ = static_cast<double>(bf16_to_f32(bits));
+    } else if (dt == infinilm::runtime::DataType::kFloat16) {
+        uint16_t bits = 0;
+        if (t->device().type() == infinilm::runtime::Device::Type::kCpu) {
+            std::memcpy(&bits, t->data(), sizeof(bits));
+        } else {
+            runtime.memcpyD2H(&bits, t->data(), sizeof(bits));
+        }
+        prev_boundary_scalar_val_ = static_cast<double>(f16_to_f32(bits));
+    }
 }
 
 infinilm::runtime::Tensor Gemma4TextModel::embed_tokens_unscaled(
@@ -686,12 +794,118 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_from_embeds(
     return hidden_states;
 }
 
+void Gemma4TextModel::send_pipeline_state(infinilm::runtime::Runtime &runtime,
+                                          const infinilm::runtime::Tensor &hidden_states,
+                                          const infinilm::runtime::Tensor &residual) const {
+    const auto shape = hidden_states->shape();
+    if (shape.size() != 3 || shape[2] != cfg_.hidden_size) {
+        throw std::runtime_error("Gemma4TextModel: invalid pipeline hidden shape");
+    }
+    const size_t tokens = shape[0] * shape[1];
+    auto pack = infinilm::runtime::Tensor::empty(
+        runtime, {2 * tokens, cfg_.hidden_size}, cfg_.dtype);
+    auto hidden = hidden_states->is_contiguous()
+                    ? hidden_states
+                    : hidden_states->contiguous(runtime);
+    pack->narrow({{0, 0, tokens}})->copy_from(
+        runtime, hidden->view({tokens, cfg_.hidden_size}));
+    auto res_dst = pack->narrow({{0, tokens, tokens}});
+    if (residual) {
+        auto res = residual->is_contiguous() ? residual : residual->contiguous(runtime);
+        res_dst->copy_from(runtime, res->view({tokens, cfg_.hidden_size}));
+    } else {
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(device_.type()),
+            res_dst, 0.0, res_dst);
+    }
+    const int peer = static_cast<int>((pp_stage_ + 1) * tp_size_ + tp_rank_);
+    infinilm::engine::distributed::send(runtime, pack, peer, world_comm_);
+}
+
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4TextModel::recv_pipeline_state(infinilm::runtime::Runtime &runtime,
+                                     const infinilm::runtime::Shape &token_shape) const {
+    if (token_shape.size() < 2) {
+        throw std::runtime_error("Gemma4TextModel: invalid pipeline token shape");
+    }
+    const size_t tokens = token_shape[0] * token_shape[1];
+    auto pack = infinilm::runtime::Tensor::empty(
+        runtime, {2 * tokens, cfg_.hidden_size}, cfg_.dtype);
+    const int peer = static_cast<int>((pp_stage_ - 1) * tp_size_ + tp_rank_);
+    infinilm::engine::distributed::recv_(runtime, pack, peer, world_comm_);
+    auto hidden = pack->narrow({{0, 0, tokens}})
+                      ->view({token_shape[0], token_shape[1], cfg_.hidden_size});
+    auto residual = pack->narrow({{0, tokens, tokens}})
+                        ->view({token_shape[0], token_shape[1], cfg_.hidden_size});
+    return {hidden, residual};
+}
+
+infinilm::runtime::Tensor Gemma4TextModel::forward_pipeline(
+    const infinilm::runtime::Tensor &position_ids,
+    infinilm::runtime::Tensor hidden_states,
+    infinilm::runtime::Tensor residual,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    auto &runtime = forward_context.require_runtime();
+    infinilm::runtime::Tensor pos_2d = position_ids;
+    const auto pos_shape = position_ids->shape();
+    if (pos_shape.size() == 2) {
+        pos_2d = position_ids->is_contiguous() ? position_ids : position_ids->contiguous(runtime);
+    } else if (pos_shape.size() == 1) {
+        auto pos_contig = position_ids->is_contiguous() ? position_ids : position_ids->contiguous(runtime);
+        pos_2d = pos_contig->view({1, pos_shape[0]});
+    } else {
+        throw std::runtime_error("Gemma4TextModel: Unexpected position_ids shape");
+    }
+
+    for (size_t local = 0; local < layers_.size(); ++local) {
+        const size_t global = local_layer_begin_ + local;
+        const auto &rope = cfg_.is_sliding(global) ? *rope_sliding_ : *rope_full_;
+        layers_[local]->forward_with_residual(
+            pos_2d, hidden_states, residual, infinilm::runtime::Tensor{},
+            rope, forward_context, {}, 1.0, nullptr);
+    }
+    if (!is_last_pp_stage()) {
+        send_pipeline_state(runtime, hidden_states, residual);
+        return hidden_states;
+    }
+    norm_->forward_inplace(runtime, hidden_states, residual, 1.0);
+    return hidden_states;
+}
+
 infinilm::runtime::Tensor Gemma4TextModel::forward(
     const infinilm::InfinilmModel::Input &input,
     infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
     const auto input_ids = input.input_ids.value();
     const auto positions = input.position_ids.value();
+
+    if (pp_size_ > 1) {
+        const auto id_shape = input_ids->shape();
+        if (id_shape.size() != 2) {
+            throw std::runtime_error("Gemma4TextModel pipeline requires 2D input_ids");
+        }
+        if (is_first_pp_stage()) {
+            const bool decode_single = id_shape[0] == 1 && id_shape[1] == 1;
+            infinilm::runtime::Tensor inputs_embeds;
+            if (decode_single) {
+                auto shape = id_shape;
+                shape.push_back(cfg_.hidden_size);
+                auto buf = embeds_buf_.view(runtime, shape, cfg_.dtype);
+                inputs_embeds = embed_tokens_->forward_into(runtime, input_ids, buf);
+            } else {
+                inputs_embeds = embed_tokens_->forward(runtime, input_ids);
+            }
+            gpu_mul_scalar_inplace(runtime, inputs_embeds, embed_scale_);
+            return forward_pipeline(positions, inputs_embeds, infinilm::runtime::Tensor{}, forward_context);
+        }
+        auto state = recv_pipeline_state(
+            runtime, infinilm::runtime::Shape{id_shape[0], id_shape[1]});
+        infinilm::runtime::Tensor residual = state.second;
+        if (has_prev_boundary_scalar_ && std::abs(prev_boundary_scalar_val_ - 1.0) > 1e-7) {
+            residual = infinilm::runtime::Tensor{};
+        }
+        return forward_pipeline(positions, state.first, residual, forward_context);
+    }
 
     const bool decode_single = input_ids->ndim() == 2
                                && input_ids->size(0) == 1

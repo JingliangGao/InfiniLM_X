@@ -37,11 +37,13 @@ Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
                          const Gemma4AudioConfigData &acfg,
                          const infinilm::engine::distributed::RankInfo &rank,
                          infinilm::backends::AttentionBackend attention_backend)
-    : cfg_(cfg), vcfg_(vcfg), acfg_(acfg) {
+    : cfg_(cfg), vcfg_(vcfg), acfg_(acfg),
+      pp_size_(static_cast<size_t>(rank.pp_size)),
+      pp_stage_(static_cast<size_t>(rank.pp_stage)) {
     language_model_ = this->bind_child(
         "language_model",
         std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend));
-    if (vcfg_.enabled) {
+    if ((pp_size_ == 1 || pp_stage_ == 0) && vcfg_.enabled) {
         vision_tower_ = this->bind_child(
             "vision_tower",
             std::make_shared<Gemma4VisionModel>(runtime, vcfg_));
@@ -50,7 +52,7 @@ Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
             std::make_shared<Gemma4MultimodalEmbedder>(
                 runtime, vcfg_.hidden_size, cfg_.hidden_size, vcfg_.rms_norm_eps, vcfg_.dtype));
     }
-    if (acfg_.enabled) {
+    if ((pp_size_ == 1 || pp_stage_ == 0) && acfg_.enabled) {
         audio_tower_ = this->bind_child(
             "audio_tower",
             std::make_shared<Gemma4AudioModel>(runtime, acfg_));
@@ -66,6 +68,9 @@ infinilm::runtime::Tensor Gemma4Model::forward(
     infinilm::global_state::ForwardContext &forward_context) const {
     if (!input.pixel_values.has_value() || input.pixel_values->empty()) {
         return language_model_->forward(input, forward_context);
+    }
+    if (pp_size_ > 1) {
+        throw std::runtime_error("Gemma4 multimodal inference is not supported with pipeline parallelism");
     }
     if (!input.input_ids.has_value() || !input.position_ids.has_value()
         || !input.tgt_sizes.has_value() || !input.image_grid_thw.has_value()
@@ -193,12 +198,14 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     acfg_ = parse_gemma4_audio_config(*model_config);
     tp_rank_ = rank.tp_rank;
     tp_size_ = rank.tp_size;
+    pp_stage_ = rank.pp_stage;
+    pp_size_ = rank.pp_size;
     tp_comm_ = rank.comm;
 
     model_ = this->bind_child(
         "model",
         std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend));
-    if (!cfg_.tie_word_embeddings) {
+    if (!cfg_.tie_word_embeddings && (pp_size_ == 1 || pp_stage_ + 1 == pp_size_)) {
         lm_head_ = this->bind_child(
             "lm_head",
             std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
@@ -226,6 +233,9 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
     infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
     auto hidden_states = model_->forward(input, forward_context);
+    if (pp_size_ > 1 && pp_stage_ + 1 != pp_size_) {
+        return {infinilm::runtime::Tensor{}, hidden_states};
+    }
 
     auto lm_head_input = hidden_states;
     if (!input.sample_all_positions && input.input_offsets.has_value()) {
@@ -325,7 +335,9 @@ void Gemma4ForConditionalGeneration::reset_cache(
     kv_cache_vec.clear();
     kv_cache_vec.resize(cfg_.num_hidden_layers);
 
-    for (size_t i = 0; i < cfg_.first_kv_shared_layer_idx; ++i) {
+    const size_t local_begin = pp_size_ > 1 ? model_->local_layer_begin() : 0;
+    const size_t local_end = pp_size_ > 1 ? model_->local_layer_end() : cfg_.first_kv_shared_layer_idx;
+    for (size_t i = local_begin; i < local_end && i < cfg_.first_kv_shared_layer_idx; ++i) {
         const size_t head_dim = cfg_.layer_head_dim(i);
         const size_t kv_heads = cfg_.layer_num_kv_heads(i);
         kv_cache_vec[i] = infinilm::cache::StaticKVCache::create_layer_kv_cache(

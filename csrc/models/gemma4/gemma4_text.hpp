@@ -11,6 +11,7 @@
 #include "gemma4_config.hpp"
 #include "gemma4_moe.hpp"
 #include "gemma4_workspace.hpp"
+#include <infiniccl/infiniccl.h>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -118,6 +119,8 @@ public:
                     const infinilm::engine::distributed::RankInfo &rank_info,
                     infinilm::backends::AttentionBackend attention_backend);
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
     infinilm::runtime::Tensor forward(
         const infinilm::InfinilmModel::Input &input,
         infinilm::global_state::ForwardContext &forward_context) const;
@@ -144,12 +147,40 @@ public:
 
     infinilm::runtime::Tensor embed_tokens_weight() const { return embed_tokens_->weight(); }
 
+    size_t local_layer_begin() const { return local_layer_begin_; }
+    size_t local_layer_end() const { return local_layer_end_; }
+    bool is_first_pp_stage() const { return pp_stage_ == 0; }
+    bool is_last_pp_stage() const { return pp_stage_ + 1 == pp_size_; }
+
 private:
+    void send_pipeline_state(infinilm::runtime::Runtime &runtime,
+                             const infinilm::runtime::Tensor &hidden_states,
+                             const infinilm::runtime::Tensor &residual) const;
+    std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> recv_pipeline_state(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Shape &token_shape) const;
+    infinilm::runtime::Tensor forward_pipeline(
+        const infinilm::runtime::Tensor &position_ids,
+        infinilm::runtime::Tensor hidden_states,
+        infinilm::runtime::Tensor residual,
+        infinilm::global_state::ForwardContext &forward_context) const;
+
     Gemma4TextConfigData cfg_;
     double embed_scale_{1.0};
     double ple_embed_scale_{1.0};
     double ple_model_proj_scale_{1.0};
     double ple_input_scale_{1.0};
+    size_t pp_size_{1};
+    size_t pp_stage_{0};
+    size_t tp_size_{1};
+    size_t tp_rank_{0};
+    size_t local_layer_begin_{0};
+    size_t local_layer_end_{0};
+    infinicclComm_t world_comm_{nullptr};
+    infinilm::runtime::Device device_{infinilm::runtime::Device::Type::kCpu, 0};
+    bool has_prev_boundary_scalar_{false};
+    double prev_boundary_scalar_val_{1.0};
+    infinilm::weights::Weight prev_boundary_scalar_;
 
     std::shared_ptr<infinilm::layers::Embedding> embed_tokens_;
     std::vector<std::shared_ptr<Gemma4DecoderLayer>> layers_;
