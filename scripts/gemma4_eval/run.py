@@ -224,7 +224,6 @@ def run_native(worker_args, modalities, workloads):
         worker_args.cache_len,
         pre_transpose=worker_args.pre_transpose,
         weight_load_mode=worker_args.weight_load_mode,
-        pp=worker_args.pp,
     )
     try:
         report = {
@@ -270,7 +269,6 @@ def parse_args():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--device", default="metax", choices=["metax", "cuda", "cpu"])
     parser.add_argument("--tp", type=int, default=1)
-    parser.add_argument("--pp", type=int, default=1)
     parser.add_argument("--cache-len", type=int, default=4096)
     parser.add_argument("--pre-transpose", action="store_true")
     parser.add_argument(
@@ -292,17 +290,9 @@ def parse_args():
         parser.error("this mode requires --eval-root and --model")
     if any(
         value is not None and value < 1
-        for value in (
-            args.tp,
-            args.pp,
-            args.cache_len,
-            args.trace_tokens,
-            args.compare_tokens,
-        )
+        for value in (args.tp, args.cache_len, args.trace_tokens, args.compare_tokens)
     ):
-        parser.error("token counts, cache length, TP size and PP size must be positive")
-    if args.pp > 1 and args.tp != 1:
-        parser.error("pipeline parallel currently requires --tp 1")
+        parser.error("token counts, cache length and TP size must be positive")
     if args.trace_tokens is not None and args.mode not in (
         "suite",
         "trace",
@@ -341,8 +331,6 @@ def model_command(args, mode, output):
             args.device,
             "--tp",
             str(args.tp),
-            "--pp",
-            str(args.pp),
             "--cache-len",
             str(args.cache_len),
             "--weight-load-mode",
@@ -458,7 +446,6 @@ def main():
     else:
         report["experiment"].update(
             tp=args.tp,
-            pp=args.pp,
             cache_len=args.cache_len,
             cache="static",
             pre_transpose=args.pre_transpose,
