@@ -291,3 +291,27 @@ def test_graph_option_tracks_actual_execution(benchmark, monkeypatch, tmp_path):
         "mixed_graph": 2,
         "host_replay": 1,
     }
+
+
+@pytest.mark.parametrize("down", ["b16gemvt_kernel", "mars_gemv::FixedGemv"])
+def test_mars_down_projection_profile(benchmark, down):
+    from mars_decode_profile import classify
+
+    names = ["gemvt"]  # PLE input
+    for layer in range(42):
+        dim = 512 if layer % 6 == 5 else 256
+        names.extend(
+            [
+                "gemvt",
+                f"flash_fwd_traits<{dim},",
+                f"flash_fwd_combine_traits<{dim},",
+                "gemvt",
+            ]
+        )
+        names.extend(["gemvt", "Gelutanh", "MulKernel", down])
+        names.extend(["gemvt", "Gelutanh", "MulKernel", "gemvt"])
+    names.append("gemvt")
+    labels = list(classify([{"name": n} for n in names], 42, True))
+    assert labels.count("MLP down") == labels.count("PLE down") == 42
+    assert labels.count("QKV/O") == 84
+    assert labels[-1] == "LM head"
