@@ -8,15 +8,35 @@
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <algorithm>
+#include <base/flash_attn_with_kvcache.h>
 #include <base/reshape_and_cache_flash.h>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace infinilm::models::gemma4 {
 namespace {
+
+// Resolve once during graph preparation. Zero delegates to the provider default.
+int64_t decode_splits(bool sliding) {
+    const auto *name = sliding ? "INFINILM_GEMMA4_FA_SLIDING_SPLITS" : "INFINILM_GEMMA4_FA_GLOBAL_SPLITS";
+    const auto *value = std::getenv(name);
+    if (!value) {
+        return 0;
+    }
+    int64_t splits = 0;
+    const auto *end = value + std::strlen(value);
+    const auto parsed = std::from_chars(value, end, splits);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || splits < 0 || splits > 32) {
+        throw std::invalid_argument(std::string(name) + " must be an integer in [0, 32]");
+    }
+    return splits;
+}
 
 // Static graph preparation validates a single physical cache row. Expose its
 // [1,H,S,D] storage as a strided [1,S,H,D] page without copying or rotating it.
@@ -396,6 +416,29 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         } else {
             k_to_cache = k_reshaped->permute({0, 2, 1, 3});
             v_to_cache = v_reshaped->permute({0, 2, 1, 3});
+        }
+    }
+
+    if (runtime.isGraphRecording() || attn_meta.static_decode_recordable) {
+        const char *native = std::getenv("INFINILM_GEMMA4_NATIVE_DECODE");
+        if (native && std::strcmp(native, "1") == 0) {
+            if (seq_len != 1 || kv_cache->size(1) != 1 || k_to_cache || !attn_meta.total_sequence_lengths) {
+                throw std::invalid_argument("Native decode requires one device-updated cache row");
+            }
+            auto output = infinilm::runtime::Tensor::empty(runtime, q_reshaped->shape(), q_reshaped->dtype());
+            infini::ops::Config cfg;
+            cfg.set_implementation_index(1);
+            const std::optional<infinilm::runtime::Tensor> none;
+            // FlashAttention counts positions to the left, excluding the current token.
+            const int64_t left = is_sliding_ && sliding_window_ ? static_cast<int64_t>(sliding_window_) - 1 : -1;
+            infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly, cfg, q_reshaped,
+                k_cache_layer->permute({0, 2, 1, 3}), v_cache_layer->permute({0, 2, 1, 3}),
+                none, none, none, none, attn_meta.total_sequence_lengths, none, none, none, none,
+                std::optional<double>{1.0}, true, std::vector<int64_t>{left, -1}, 0.0, true,
+                decode_splits(is_sliding_), false, output, none);
+            auto flat = output->view({1, 1, num_heads_ * head_dim_});
+            return o_proj_->forward(runtime, flat);
         }
     }
 

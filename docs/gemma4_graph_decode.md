@@ -5,6 +5,93 @@
 1. 录制。模型正常调用 execution::submit，框架保存算子实例、参数、张量地址和工作区。这个阶段不会跑完整的数值计算。
 2. 设备捕获。Graph::instantiate 按捕获能力分段，借助 InfiniRT 在同一条流上捕获连续的安全算子。Mars 使用 hcStreamBeginCapture，MetaX 使用 mcStreamBeginCapture。回放时 Graph::run 顺序启动设备图和需要主机调度的算子。主机只计算元数据、切片和调度，张量计算仍由设备完成。
 
+## P1 实验开关
+
+默认使用 P0 分段图。仅在编入 InfiniOps 的 FlashAttnWithKvcache 实现 1 后，设置 `INFINILM_GEMMA4_NATIVE_DECODE=1` 并启用图模式。用同一份 SDK 编译和运行，缺少实现时不要开启。已在 Mars X203 验证 E2B、E4B 和 31B，完整 logits 尚未对齐，不能替代默认路径。
+
+P0 写完当前槽位，P1 从设备上的 int32 总长度读出 end。全局层读取 [0, end)，滑窗层读取 [max(0, end - W), end)。传给接口的左侧范围是 W - 1，另一个位置由当前 token 占用。KV 仍按头连续存储，视图转换不复制。共享层只读缓存。
+
+默认实验实现复用 FlashAttnWithKvcache 接口，使用三个独立内核计算 QK、Softmax、加权求和。仅支持单行单 token、BF16、头维 256 或 512、缩放 1。录制时按查询头数 × min(容量, 窗口) × 2 字节预留分数工作区，全局层按容量预留。回放时启动形状固定，内核按有效长度访存，无需主机逐层重新切片。完整设备图仍需主机提交每步输入和启动回放。
+
+在 InfiniOps 目录下，用装有实验实现的 SDK 运行 Mars 独立测试。随后在 InfiniLM 根目录运行严格回归，保留逐元素比较。
+
+```bash
+g++ -std=c++17 -I"$INFINI_ROOT/include" tests/static_decode_replay.cc -L"$INFINI_ROOT/lib" -linfiniops -linfinirt -o replay
+LD_LIBRARY_PATH="$INFINI_ROOT/lib:$LD_LIBRARY_PATH" ./replay
+# 切换到 InfiniLM 根目录
+GEMMA4_DEVICE=mars INFINILM_GEMMA4_NATIVE_DECODE=1 python -m pytest -q test/models/gemma4/test_graph_decode.py
+```
+
+### Mars 原生 hcFlashAttn 实验
+
+在上述实现 1 的构建中，给 InfiniOps 的 CMake 配置追加 `-DINFINIOPS_MARS_HC_FLASH=ON`，并指定 `docs/ops_metax_gemma4.json` 作为算子配置。该选项默认关闭，仅 Mars 生效。需 HPCC 的 flash_attn/flash_attn.h 和 libhcFlashAttn.so。保持模型开关 `INFINILM_GEMMA4_NATIVE_DECODE=1`，核对进程实际加载的 libinfiniops.so 路径与 hcFlashAttn 依赖。
+
+原生路径直接调用 C++ mha_fwd_kvcache，使用现有 KV 的步长、设备长度和当前流。P0 已追加 K/V，调用时不重复写入。缩放为 1，num_splits 为 0 时自动选择，每个查询头预留一个 FP32 LSE。多分片时额外预留分片的 FP32 LSE 和输出，工作区各区段按 256 字节对齐。该设置依照 Mars HPCC 3.8.2.5 验证，不能据此推断 MACA 行为。比较不同构建要使用同一批输入，并分别核验回放命中、与 eager 的差异以及真实吞吐。
+
+### Mars 分片扫描
+
+在启用 hcFlashAttn 的 Mars 构建中，设置下列变量后启动新进程。构建图时解析参数，回放时保持分片数固定。未设置或 0 按下表选择，显式值范围为 1 至 32。其他实现仅接受 0。示例用于 E2B 长文本实验。
+
+```bash
+export INFINILM_GEMMA4_NATIVE_DECODE=1
+export INFINILM_GEMMA4_FA_SLIDING_SPLITS=32
+export INFINILM_GEMMA4_FA_GLOBAL_SPLITS=12
+INFINILM_REQUIRE_DEVICE_GRAPH=1 python scripts/gemma4_eval/run.py performance --device mars --graph \
+  --model /data/models/gemma-4-E2B-it --eval-root /data/eval_gemma4 --output results/fa32-12
+```
+
+| Mars X203 布局 | 查询头 / KV 头 | 容量 | 滑窗 / 全局分片 |
+| --- | --- | ---: | --- |
+| E2B、E4B | 8 / 1 或 2 | 4096 | 32 / 12 |
+| 31B | 32 / 滑窗 16、全局 4 | 2048 | 16 / 3 |
+
+InfiniOps 通过 C++ 宏选择后端配置。只有 Mars 构建同时定义 `WITH_MARS` 和 `INFINIOPS_MARS_HC_FLASH` 时才编译上表。模型显式指定的分片数优先。自动模式在构造算子时查询设备名，型号、头数、头维、缓存容量或窗口不匹配时使用 1。回放时不再查询。未开启 hcFlashAttn 的 Mars 和 MACA 均沿用通用路径，分片参数保持 0。
+
+在 InfiniOps 根目录执行下列命令复现单算子扫描。默认采用 E2B 的 8 个查询头、1 个 KV 头，缓存容量 4096。可用第三个参数指定 E4B（8 个查询头、2 个 KV 头、容量 4096）或 31B（32 个查询头、滑窗 16 个 KV 头、全局 4 个 KV 头、容量 2048）。窗口长度分别为 512 和 1024。每组只捕获一次，按不同有效长度回放，包括满缓存后重回 17。CSV 各列为头维、分片数、长度、工作区字节数、相对单分片最大绝对差和回放中位耗时（微秒）。退出码检查运行错误、非有限值和尾部保护区；检查数值差异还需查看 CSV。
+
+```bash
+g++ -std=c++17 -O2 -Isrc -I/opt/hpcc/include -L/opt/hpcc/lib tests/mars_flash_splits.cc -lhcFlashAttn -lhcruntime -o scan
+for s in 1 2 4 8 16 32 3 6 12 24; do
+  for d in 256 512; do
+    ./scan "$d" "$s" > "$d-$s.csv" || exit 1
+  done
+done
+```
+
+对 E4B 和 31B 分开扫描两种头维。scan 模式在一个进程中依次测试 10 个分片数，异常时立即停止，保留非零退出码和已有输出。可单独运行 `./scan 256 6 31B` 复核某一组合。
+
+```bash
+for model in E4B 31B; do
+  for dim in 256 512; do
+    ./scan "$dim" scan "$model" > "$model-$dim.csv" || exit 1
+  done
+done
+```
+
+单层耗时来自独立设备图回放，覆盖 hcFlashAttn 和分片归并，不含 QKV 投影、RoPE、KV 写入和输出投影。将两类单层耗时分别乘模型中的层数再求和，可估算每步的注意力计算开销。完整图中不存在每层单独启动设备图的开销，且缓存状态不同，估算值须与模型实测分开报告。
+
+### Mars Decode 性能跟踪
+
+使用同一 Release SDK 编译和运行。下面命令针对 HPCC 3.8.2.5 单卡、单行、无其他 GPU 任务的原生 FA 图。E2B 与 E4B 使用容量 4096，31B 使用 2048。按实际路径指定 trace 文件。
+
+```bash
+export INFINILM_GEMMA4_NATIVE_DECODE=1 INFINILM_REQUIRE_DEVICE_GRAPH=1
+unset INFINILM_GEMMA4_FA_SLIDING_SPLITS INFINILM_GEMMA4_FA_GLOBAL_SPLITS
+P=scripts/gemma4_eval/mars_decode_profile.py
+/opt/hpcc/bin/hcTracer --odname e4trace python "$P" probe /data/models/gemma-4-E4B-it --eval-root /data/eval_gemma4 --cache-len 4096
+python "$P" report E4B e4trace/tracer_out-*.json E4B-profile.csv
+```
+
+分析器按相邻 hcGraphLaunch 分步，排除首次和无后续边界的末次。设备事件来自此版本的类别 1，时间戳单位纳秒。按内核名识别 FA、Norm、RoPE 等，按 Gemma 4 执行顺序区分 MLP、逐层嵌入、注意力投影和词表投影。若更改融合方式、后端或并发设置，请重新核验事件布局。跟踪中的启动间隔只用于分析，正式计时需关闭跟踪。
+
+在 InfiniOps 根目录编译策略测试。三条命令分别检查 Mars 原生 FA、Mars 通用路径与 MACA 的参数选择，不需要 GPU。
+
+```bash
+g++ -std=c++17 -Isrc -fsyntax-only -DWITH_MARS=1 -DINFINIOPS_MARS_HC_FLASH=1 tests/mars_split_policy.cc
+g++ -std=c++17 -Isrc -fsyntax-only -DWITH_MARS=1 tests/mars_split_policy.cc
+g++ -std=c++17 -Isrc -fsyntax-only -DWITH_METAX=1 tests/mars_split_policy.cc
+```
+
 ## 沿一条请求读代码
 
 | 位置 | 观察点 |
