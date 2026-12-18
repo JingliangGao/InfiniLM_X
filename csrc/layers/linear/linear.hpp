@@ -58,6 +58,10 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
 
+    infinilm::runtime::Tensor forward_into(infinilm::runtime::Runtime &runtime,
+                                           infinilm::runtime::Tensor &input,
+                                           infinilm::runtime::Tensor &output) const override;
+
 protected:
     infinilm::runtime::Size tp_rank_ = 0;
     infinilm::runtime::Size tp_size_ = 1;

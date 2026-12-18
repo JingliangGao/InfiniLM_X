@@ -468,6 +468,12 @@ def load_model_state_dict_by_file(
                             for name, info in shard.tensors.items()
                             if _is_qwen_offset_norm(name)
                         )
+                if is_pipeline_parallel and shard_raw:
+                    with SafeTensorsMmap(file_path) as shard:
+                        local_keys = set(shard.tensors) & model_key_set
+                        if selection.get("keys") is not None:
+                            local_keys &= set(selection["keys"])
+                        selection["keys"] = sorted(local_keys)
                 params = _load_checkpoint_shard(
                     file_path, None, (), raw=shard_raw, **selection
                 )

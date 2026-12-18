@@ -86,6 +86,9 @@ inline infinilm::runtime::Tensor dense_projection(
 // NZ weights retain the same logical [IC, OC] contract as packed ND weights.
 // aclnnMatmulWeightNz has no alpha parameter; preserve scaled-linear semantics
 // with Fill+Mul instead of excluding those layers from NZ loading.
+// NOTE: MatmulWeightNz 仅 Ascend 后端提供，非 Ascend 构建下 InfiniOps 不会生成
+// 其 OperatorFactory，故此处按 INFINILM_ENABLE_ASCEND_NZ 条件编译。    JingliangGao 2026/12/07
+#ifdef INFINILM_ENABLE_ASCEND_NZ
 inline infinilm::runtime::Tensor dense_projection_nz(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
     const infinilm::runtime::Tensor &weight, const std::optional<infinilm::runtime::Tensor> &bias,
@@ -122,5 +125,6 @@ inline infinilm::runtime::Tensor dense_projection_nz(
     }
     return output;
 }
+#endif // INFINILM_ENABLE_ASCEND_NZ   JingliangGao 2026/12/07
 
 } // namespace infinilm::layers::linear

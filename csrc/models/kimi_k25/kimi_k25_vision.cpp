@@ -144,10 +144,17 @@ infinilm::runtime::Tensor KimiK25VisionPosEmbed::forward(infinilm::runtime::Runt
     auto resized = infinilm::runtime::Tensor::empty(
         runtime, {nchw->size(0), nchw->size(1), grid_h, grid_w}, nchw->dtype());
     const std::vector<int64_t> output_size{static_cast<int64_t>(grid_h), static_cast<int64_t>(grid_w)};
+#ifdef INFINILM_HAS_BICUBIC_UPSAMPLE
     infinilm::execution::submit<infini::ops::UpsampleBicubic2d>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::UpsampleBicubic2d::DefaultConfig(runtime.device().type()),
         nchw, output_size, false, std::optional<double>{}, std::optional<double>{}, resized);
+#else
+    /* solve the problem of UpsampleBicubic2d not provided.  JingliangGao 2026/12/08/ */
+    throw std::runtime_error(
+        "UpsampleBicubic2d is not provided by the installed InfiniOps; "
+        "Kimi-K25 vision resize requires an InfiniOps build that implements it");
+#endif
     return resized->squeeze(0)
         ->permute({1, 2, 0})
         ->contiguous(runtime)

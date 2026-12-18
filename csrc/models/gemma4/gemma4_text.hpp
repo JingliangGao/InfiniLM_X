@@ -10,6 +10,8 @@
 #include "gemma4_attention.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_moe.hpp"
+#include "gemma4_workspace.hpp"
+#include <infiniccl/infiniccl.h>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -37,6 +39,10 @@ public:
 private:
     std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> down_proj_;
+
+    mutable DecodeScratchBuffer gate_up_buf_;
+    mutable DecodeScratchBuffer activation_buf_;
+    mutable DecodeScratchBuffer down_proj_buf_;
 };
 
 class Gemma4DecoderLayer : public infinilm::weights::ModelWeights {
@@ -64,13 +70,22 @@ public:
         const infinilm::runtime::Tensor &per_layer_input,
         const Gemma4RotaryCache &rope_cache,
         infinilm::global_state::ForwardContext &forward_context,
-        const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
+        const std::vector<std::pair<size_t, size_t>> &vision_spans = {},
+        double residual_scale = 1.0,
+        const infinilm::layers::RMSNorm *deferred_input_norm = nullptr) const;
+
+    double layer_scalar() const { return layer_scalar_val_; }
+
+    const std::shared_ptr<infinilm::layers::RMSNorm> &post_per_layer_input_norm() const {
+        return post_per_layer_input_norm_;
+    }
 
 private:
     size_t layer_idx_{0};
     size_t hidden_size_{0};
     size_t ple_dim_{0};
     bool enable_moe_block_{false};
+    double rms_norm_eps_{1e-6};
     double layer_scalar_val_{1.0};
 
     std::shared_ptr<Gemma4Attention> self_attn_;
@@ -91,6 +106,10 @@ private:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> per_layer_input_gate_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> per_layer_projection_;
     std::shared_ptr<infinilm::layers::RMSNorm> post_per_layer_input_norm_;
+
+    mutable DecodeScratchBuffer post_attn_norm_buf_;
+    mutable DecodeScratchBuffer ple_gate_buf_;
+    mutable DecodeScratchBuffer ple_proj_buf_;
 };
 
 class Gemma4TextModel : public infinilm::weights::ModelWeights {
@@ -99,6 +118,8 @@ public:
                     const Gemma4TextConfigData &cfg,
                     const infinilm::engine::distributed::RankInfo &rank_info,
                     infinilm::backends::AttentionBackend attention_backend);
+
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
     infinilm::runtime::Tensor forward(
         const infinilm::InfinilmModel::Input &input,
@@ -126,12 +147,40 @@ public:
 
     infinilm::runtime::Tensor embed_tokens_weight() const { return embed_tokens_->weight(); }
 
+    size_t local_layer_begin() const { return local_layer_begin_; }
+    size_t local_layer_end() const { return local_layer_end_; }
+    bool is_first_pp_stage() const { return pp_stage_ == 0; }
+    bool is_last_pp_stage() const { return pp_stage_ + 1 == pp_size_; }
+
 private:
+    void send_pipeline_state(infinilm::runtime::Runtime &runtime,
+                             const infinilm::runtime::Tensor &hidden_states,
+                             const infinilm::runtime::Tensor &residual) const;
+    std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> recv_pipeline_state(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Shape &token_shape) const;
+    infinilm::runtime::Tensor forward_pipeline(
+        const infinilm::runtime::Tensor &position_ids,
+        infinilm::runtime::Tensor hidden_states,
+        infinilm::runtime::Tensor residual,
+        infinilm::global_state::ForwardContext &forward_context) const;
+
     Gemma4TextConfigData cfg_;
     double embed_scale_{1.0};
     double ple_embed_scale_{1.0};
     double ple_model_proj_scale_{1.0};
     double ple_input_scale_{1.0};
+    size_t pp_size_{1};
+    size_t pp_stage_{0};
+    size_t tp_size_{1};
+    size_t tp_rank_{0};
+    size_t local_layer_begin_{0};
+    size_t local_layer_end_{0};
+    infinicclComm_t world_comm_{nullptr};
+    infinilm::runtime::Device device_{infinilm::runtime::Device::Type::kCpu, 0};
+    bool has_prev_boundary_scalar_{false};
+    double prev_boundary_scalar_val_{1.0};
+    infinilm::weights::Weight prev_boundary_scalar_;
 
     std::shared_ptr<infinilm::layers::Embedding> embed_tokens_;
     std::vector<std::shared_ptr<Gemma4DecoderLayer>> layers_;
@@ -143,6 +192,11 @@ private:
 
     std::shared_ptr<Gemma4RotaryCache> rope_sliding_;
     std::shared_ptr<Gemma4RotaryCache> rope_full_;
+
+    mutable DecodeScratchBuffer embeds_buf_;
+    mutable DecodeScratchBuffer ple_tok_buf_;
+    mutable DecodeScratchBuffer ple_proj_buf_;
+    mutable DecodeScratchBuffer ple_norm_buf_;
 };
 
 } // namespace infinilm::models::gemma4

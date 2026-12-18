@@ -117,6 +117,35 @@ infinilm::runtime::Tensor BaseLinear::forward(infinilm::runtime::Runtime &runtim
     return compute_linear(runtime, input);
 }
 
+infinilm::runtime::Tensor BaseLinear::forward_into(infinilm::runtime::Runtime &runtime,
+                                                    infinilm::runtime::Tensor &input,
+                                                    infinilm::runtime::Tensor &output) const {
+    runtime.assertOwnerThread();
+    if (!output) {
+        return forward(runtime, input);
+    }
+    if (!infinilm::quantization::is_w4(quantization_->get_quant_scheme())) {
+        if (auto dense = std::dynamic_pointer_cast<const infinilm::quantization::NoneQuantization>(quantization_)) {
+            auto result = dense->forward_into(runtime, bound_params_, input, has_bias_, alpha_, output);
+            if (result) {
+                return result;
+            }
+        }
+    }
+    return forward(runtime, input);
+}
+
+std::optional<size_t> BaseLinear::local_output_features() const {
+    if (infinilm::quantization::is_w4(quantization_->get_quant_scheme())) {
+        return std::nullopt;
+    }
+    auto dense = std::dynamic_pointer_cast<const infinilm::quantization::NoneQuantization>(quantization_);
+    if (!dense) {
+        return std::nullopt;
+    }
+    return dense->local_output_features(bound_params_);
+}
+
 infinilm::runtime::Tensor BaseLinear::forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input,
                                               infinilm::runtime::Tensor &residual) const {
     runtime.assertOwnerThread();

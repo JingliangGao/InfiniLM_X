@@ -64,6 +64,23 @@ void gpu_gelu_tanh_inplace(infinilm::runtime::Runtime &runtime,
         a, std::string("tanh"), a);
 }
 
+void gpu_gelu_tanh_mul_inplace(infinilm::runtime::Runtime &runtime,
+                               infinilm::runtime::Tensor &gate,
+                               const infinilm::runtime::Tensor &up) {
+    const auto dev_type = runtime.device().type();
+    if (dev_type == infinilm::runtime::Device::Type::kCpu
+        || dev_type == infinilm::runtime::Device::Type::kNvidia) {
+        infinilm::execution::submit<infini::ops::GeluTanhMul>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::GeluTanhMul::DefaultConfig(dev_type),
+            gate, up, gate);
+        INFINILM_TRACE_OP(GeluTanhMul, gate);
+    } else {
+        gpu_gelu_tanh_inplace(runtime, gate);
+        gpu_mul_inplace(runtime, gate, up);
+    }
+}
+
 infinilm::runtime::Tensor gpu_rmsnorm_unscaled(infinilm::runtime::Runtime &runtime,
                                                const infinilm::runtime::Tensor &x,
                                                const infinilm::runtime::Tensor &ones,
@@ -349,8 +366,7 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
             auto gu2 = gu->view({2, moe_intermediate_size_});
             auto gate = gu2->narrow({{0, 0, 1}});
             auto up = gu2->narrow({{0, 1, 1}});
-            gpu_gelu_tanh_inplace(runtime, gate);
-            gpu_mul_inplace(runtime, gate, up);
+            gpu_gelu_tanh_mul_inplace(runtime, gate, up);
             auto w_dn_t = dn_bank->narrow({{0, e, 1}})->squeeze(0)->permute({1, 0});
             if (slot == 0) {
                 gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, w, acc, 0.0F);
@@ -432,8 +448,7 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
             gate = gu->narrow({{1, 0, moe_intermediate_size_}})->contiguous(runtime);
             up = gu->narrow({{1, moe_intermediate_size_, moe_intermediate_size_}})->contiguous(runtime);
         }
-        gpu_gelu_tanh_inplace(runtime, gate);
-        gpu_mul_inplace(runtime, gate, up);
+        gpu_gelu_tanh_mul_inplace(runtime, gate, up);
         auto w_dn_t = dn_bank->narrow({{0, slice.expert_id, 1}})->squeeze(0)->permute({1, 0});
         gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, 1.0F, y_e);
     }

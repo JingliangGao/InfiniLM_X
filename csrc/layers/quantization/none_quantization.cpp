@@ -81,9 +81,16 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     auto input_contiguous = input->contiguous(runtime);
 
     if (current_layout == WeightLayout::AscendNz) {
+
+// checkout Ascend FRACTAL_NZ weight layout.  JingliangGao 2026/12/07
+#ifdef INFINILM_ENABLE_ASCEND_NZ
         auto output = infinilm::layers::linear::dense_projection_nz(
             runtime, input_contiguous, weight, bias_opt, alpha, output_dtype_);
         return narrow_nz_output(runtime, output, weight);
+#else
+        throw std::runtime_error(
+            "Ascend FRACTAL_NZ weight layout requires an Ascend build of InfiniOps");
+#endif
     }
     if (current_layout == WeightLayout::PackedNd) {
         return infinilm::layers::linear::dense_projection(
@@ -91,6 +98,53 @@ infinilm::runtime::Tensor NoneQuantization::forward(
             bias_opt, alpha, output_dtype_, true);
     }
     return infinilm::layers::linear::dense_projection(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)), bias_opt, alpha, output_dtype_, false);
+}
+
+infinilm::runtime::Tensor NoneQuantization::forward_into(
+    infinilm::runtime::Runtime &runtime,
+    const ParamsMap &params,
+    const infinilm::runtime::Tensor &input,
+    bool has_bias,
+    float alpha,
+    infinilm::runtime::Tensor output) const {
+    if (!output) {
+        return {};
+    }
+    auto weight = params.at("weight");
+    std::optional<infinilm::runtime::Tensor> bias_opt;
+    if (has_bias) {
+        bias_opt = params.at("bias");
+    }
+    const auto current_layout = weight_layout(weight);
+    if (current_layout == WeightLayout::AscendNz) {
+        return {};
+    }
+    auto input_contiguous = input->contiguous(runtime);
+    if (current_layout == WeightLayout::PackedNd) {
+        return infinilm::layers::linear::dense_projection(
+            runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight),
+            bias_opt, alpha, output_dtype_, true, output);
+    }
+    return infinilm::layers::linear::dense_projection(
+        runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)),
+        bias_opt, alpha, output_dtype_, false, output);
+}
+
+std::optional<size_t> NoneQuantization::local_output_features(const ParamsMap &params) const {
+    const auto weight_it = params.find("weight");
+    if (weight_it == params.end() || !weight_it->second) {
+        return std::nullopt;
+    }
+    const auto &weight = weight_it->second;
+    switch (weight_layout(weight)) {
+        case WeightLayout::None:
+            return weight->ndim() == 2 ? std::optional<size_t>{weight->size(0)} : std::nullopt;
+        case WeightLayout::PackedNd:
+            return weight->ndim() == 2 ? std::optional<size_t>{weight->size(1)} : std::nullopt;
+        case WeightLayout::AscendNz:
+            return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 std::vector<SplitParam> NoneQuantization::split_params(
@@ -162,6 +216,8 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
                 && dtype_eligible && output_eligible && pending->ndim() == 2
                 && packed_k % 16 == 0 && (packed_n % 16 == 0 || pad_eligible)) {
+
+#ifdef INFINILM_ENABLE_ASCEND_NZ
                 const infinilm::runtime::Tensor *conversion_source = &pending;
                 if (packed_n % 16 != 0) {
                     const size_t padded_n = (packed_n + 15) / 16 * 16;
@@ -178,6 +234,12 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
                 weight_it->second = nz_weight;
                 erase_weight_layout(pending);
                 set_weight_layout(nz_weight, WeightLayout::AscendNz, packed_n);
+#else
+                /* check Ascend FRACTAL_NZ weight layout. JingliangGao 2026/12/08/ */
+                throw std::runtime_error(
+                    "Ascend FRACTAL_NZ weight layout requires an Ascend build of InfiniOps");
+#endif
+
             }
         } catch (...) {
             const auto failure = std::current_exception();

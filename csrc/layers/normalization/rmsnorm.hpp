@@ -54,6 +54,10 @@ public:
      */
     Tensor forward(Runtime &runtime, const Tensor &x) const;
 
+    // Writes the normalized output into reusable `out` storage when its
+    // shape/dtype match; otherwise allocates a new tensor.
+    Tensor forward_into(Runtime &runtime, const Tensor &x, Tensor &out) const;
+
     /**
      * @brief Forward pass: apply RMSNorm in-place with residual
      *
@@ -61,13 +65,20 @@ public:
      *       Will be modified in-place to the normalized output.
      * @param residual Residual tensor to add to input before normalization.
      *       Will be modified in-place to the sum of input and residual.
+     * @param residual_scale Optional scalar applied after the addition and
+     *       before normalization/residual publication.
      *
      * The normalization is applied over the last dimension.
      * For example:
      *   Input: [batch, seq_len, hidden_size] -> normalize over hidden_size
      *   Input: [batch, hidden_size] -> normalize over hidden_size
      */
-    void forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual) const;
+    void forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual,
+                         double residual_scale = 1.0) const;
+
+    // Fused RMSNorm followed by residual accumulation:
+    // residual += rmsnorm(x, weight, eps); x is read only.
+    void forward_norm_add(Runtime &runtime, const Tensor &x, Tensor &residual) const;
 
     // Module information
     size_t normalized_shape() const { return normalized_shape_; }

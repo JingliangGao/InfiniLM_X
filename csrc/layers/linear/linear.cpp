@@ -85,6 +85,15 @@ infinilm::runtime::Tensor RowParallelLinear::forward(infinilm::runtime::Runtime 
     return BaseLinear::forward(runtime, input);
 }
 
+infinilm::runtime::Tensor RowParallelLinear::forward_into(infinilm::runtime::Runtime &runtime,
+                                                          infinilm::runtime::Tensor &input,
+                                                          infinilm::runtime::Tensor &output) const {
+    if (tp_size_ > 1 && communicator_ != nullptr) {
+        return forward(runtime, input);
+    }
+    return BaseLinear::forward_into(runtime, input, output);
+}
+
 } // namespace infinilm::nn
 
 namespace infinilm::layers::linear {

@@ -75,6 +75,8 @@ end
 if os.isdir(ASCEND_ROOT .. "/include") then
     add_includedirs(ASCEND_ROOT .. "/include")
     add_linkdirs(ASCEND_ROOT .. "/lib64")
+    -- 添加宏定义，使 Kimi K3 权重路径依赖 Ascend 专属算子（MatmulWeightNz/TransMatmulWeightNz）   JingliangGao 2026/12/08/ 
+    add_defines("INFINILM_ENABLE_ASCEND_NZ")
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
