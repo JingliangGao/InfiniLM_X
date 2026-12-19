@@ -83,6 +83,25 @@ htcc -std=c++17 -O3 -Wno-deprecated-declarations -Isrc -I/opt/hpcc/include tests
 for seed in 42 43 44; do ./mars_gemv "$seed" >"seed$seed.csv" || exit 1; done
 ```
 
+#### P3 补测 · 直接调用 hcBLAS GEMV（2026-12-19）
+
+Mars X203，HPCC 3.8.2.5。保留框架的 hcblasGemmStridedBatchedEx。使用上面的微基准可执行文件，运行 `for s in 42 43 44 45 46; do ./mars_gemv "$s" vendor >"$s.csv" || exit 1; done`。另用 `/opt/hpcc/bin/hcTracer --odname trace ./mars_gemv 42 vendor` 检查内核。原始记录位于本地 `Mars_Graph_20261219/GEMV/vendor`。
+
+BF16 输入和输出，单批，权重按列主序 [K,N] 转置，alpha=1、beta=0。按表头顺序测量，指针数组提前放入设备。表中单位为 µs，取五个种子各自耗时中位数的中位数。
+
+| N × K | GEMM 自动 | hcblasTSTgemvStridedBatched | hcblasTSTgemvBatched |
+| --- | ---: | ---: | ---: |
+| 12288 × 1536 | 29.332 | 29.230 | 29.855 |
+| 1536 × 6144 | 17.249 | 17.203 | 17.608 |
+| 24576 × 1536 | 52.004 | 51.988 | 53.151 |
+| 1536 × 12288 | 29.112 | 29.082 | 29.558 |
+| 20480 × 2560 | 70.272 | 70.246 | 71.905 |
+| 2560 × 10240 | 39.245 | 39.060 | 40.796 |
+| 43008 × 5376 | 285.906 | 285.880 | 287.974 |
+| 5376 × 21504 | 151.716 | 151.747 | 153.016 |
+
+两种直接接口各 40 组输出均与 GEMM 基线逐元素数值一致。独立跟踪共 6264 次 GEMV，GEMM 与 Strided 的内核名、模板参数、grid 和 block 对应相同，含两种 down 形状上的 b16gemvt_wave_kernel。Strided 耗时变化 −0.47% 至 +0.02%，固定测试顺序下无法据此断言加速。指针数组版慢 0.72% 至 3.95%。本次仅测设备图内投影，不含整模型与 MACA。
+
 ### Mars Decode 性能跟踪
 
 使用同一 Release SDK 编译和运行。下面命令针对 HPCC 3.8.2.5 单卡、单行、无其他 GPU 任务的原生 FA 图。E2B 与 E4B 使用容量 4096，31B 使用 2048。按实际路径指定 trace 文件。
