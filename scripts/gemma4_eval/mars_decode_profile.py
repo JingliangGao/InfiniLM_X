@@ -10,7 +10,7 @@ from pathlib import Path
 
 def classify(events, layers, ple):
     names = [i["name"] for i in events]
-    linear = [i for i, n in enumerate(names) if "gemvt" in n or "FixedGemv" in n]
+    linear = [i for i, n in enumerate(names) if "gemvt" in n]
     gelus = [i for i, n in enumerate(names) if "Gelutanh" in n]
     if len(gelus) != layers * (2 if ple else 1) or not linear:
         raise ValueError("Unexpected MLP layout")

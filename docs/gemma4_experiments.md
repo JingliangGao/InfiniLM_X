@@ -2,6 +2,12 @@
 
 更新于 2026-12-19。**Mars X203 上 P0 已通过，P1 已单图回放，logits 严格回归未通过。MACA 待测。** 默认 BF16、TP=1、静态单行。下表吞吐单位均为 tokens/s。不同硬件、构建与输入长度分开比较。
 
+## 图捕获与 FA 清理 · 无卡构建验证
+
+- 删除三内核静态 Attention、模型层 FA 开关和手动分片变量。Mars 由构建选项和已注册实现选择原生 FA，默认分段图。MACA 保留分段图。历史命令中的环境变量只适用于当时的提交。
+- Mars Release 的 hcFlashAttn ON / OFF 构建通过。独立进程验证注册列表分别为 [1] 和空，只有 ON 链接 libhcFlashAttn。模型 attention 翻译单元与厂商 GEMV 微基准编译通过。两端清单生成通过，未跑 GPU 回放或 MACA 编译。
+- 删除测试目录中的自写 GEMV。原始对照见 InfiniOps `22fc1b7`，当前仅保留厂商接口比较。
+
 ## P3 · Mars X203 BF16 GEMV（2026-12-19，生产路径已撤销）
 
 P2 中 E2B、E4B、31B 的 MLP 投影分别占设备耗时 31%、39%、55%。生产路径统一使用 hcBLAS，保留微基准和历史跟踪分析。直接调用 Strided GEMV 与原 GEMM 分发的内核及网格一致。下列开关数据来自撤销前的实验版本。[微基准与直接接口复测](gemma4_graph_decode.md#mars-x203-单行-bf16-gemv-实验)。

@@ -5,37 +5,32 @@
 1. 录制。模型正常调用 execution::submit，框架保存算子实例、参数、张量地址和工作区。这个阶段不会跑完整的数值计算。
 2. 设备捕获。Graph::instantiate 按捕获能力分段，借助 InfiniRT 在同一条流上捕获连续的安全算子。Mars 使用 hcStreamBeginCapture，MetaX 使用 mcStreamBeginCapture。回放时 Graph::run 顺序启动设备图和需要主机调度的算子。主机只计算元数据、切片和调度，张量计算仍由设备完成。
 
-## P1 实验开关
+## 静态 Decode 路径选择
 
-默认使用 P0 分段图。仅在编入 InfiniOps 的 FlashAttnWithKvcache 实现 1 后，设置 `INFINILM_GEMMA4_NATIVE_DECODE=1` 并启用图模式。用同一份 SDK 编译和运行，缺少实现时不要开启。已在 Mars X203 验证 E2B、E4B 和 31B，完整 logits 尚未对齐，不能替代默认路径。
+默认构建使用 P0 分段图。Mars 构建启用 hcFlashAttn 并注册 FlashAttnWithKvcache 实现 1 时，Gemma 4 在静态单行 BF16 图准备阶段自动选择原生 FA。仅适用于头维 256 或 512。普通 eager 不变。MACA 与未注册该实现的构建使用 P0。对比两条路径需分别构建 InfiniOps，切换后重启进程。原生 FA 的严格 logits 回归仍未通过。
 
 P0 写完当前槽位，P1 从设备上的 int32 总长度读出 end。全局层读取 [0, end)，滑窗层读取 [max(0, end - W), end)。传给接口的左侧范围是 W - 1，另一个位置由当前 token 占用。KV 仍按头连续存储，视图转换不复制。共享层只读缓存。
 
-默认实验实现复用 FlashAttnWithKvcache 接口，使用三个独立内核计算 QK、Softmax、加权求和。仅支持单行单 token、BF16、头维 256 或 512、缩放 1。录制时按查询头数 × min(容量, 窗口) × 2 字节预留分数工作区，全局层按容量预留。回放时启动形状固定，内核按有效长度访存，无需主机逐层重新切片。完整设备图仍需主机提交每步输入和启动回放。
-
-在 InfiniOps 目录下，用装有实验实现的 SDK 运行 Mars 独立测试。随后在 InfiniLM 根目录运行严格回归，保留逐元素比较。
+在 InfiniOps 目录下，用启用 hcFlashAttn 的 SDK 运行 Mars 独立测试。随后在 InfiniLM 根目录运行严格回归，保留逐元素比较。
 
 ```bash
 g++ -std=c++17 -I"$INFINI_ROOT/include" tests/static_decode_replay.cc -L"$INFINI_ROOT/lib" -linfiniops -linfinirt -o replay
 LD_LIBRARY_PATH="$INFINI_ROOT/lib:$LD_LIBRARY_PATH" ./replay
 # 切换到 InfiniLM 根目录
-GEMMA4_DEVICE=mars INFINILM_GEMMA4_NATIVE_DECODE=1 python -m pytest -q test/models/gemma4/test_graph_decode.py
+GEMMA4_DEVICE=mars python -m pytest -q test/models/gemma4/test_graph_decode.py
 ```
 
-### Mars 原生 hcFlashAttn 实验
+### Mars 原生 hcFlashAttn 构建
 
-在上述实现 1 的构建中，给 InfiniOps 的 CMake 配置追加 `-DINFINIOPS_MARS_HC_FLASH=ON`，并指定 `docs/ops_metax_gemma4.json` 作为算子配置。该选项默认关闭，仅 Mars 生效。需 HPCC 的 flash_attn/flash_attn.h 和 libhcFlashAttn.so。保持模型开关 `INFINILM_GEMMA4_NATIVE_DECODE=1`，核对进程实际加载的 libinfiniops.so 路径与 hcFlashAttn 依赖。
+在上述实现 1 的构建中，给 InfiniOps 的 CMake 配置追加 `-DINFINIOPS_MARS_HC_FLASH=ON`，并指定 `docs/ops_mars_gemma4.json` 作为算子配置。该选项默认关闭，仅 Mars 生效。需 HPCC 的 flash_attn/flash_attn.h 和 libhcFlashAttn.so。核对进程实际加载的 libinfiniops.so 路径与 hcFlashAttn 依赖。
 
 原生路径直接调用 C++ mha_fwd_kvcache，使用现有 KV 的步长、设备长度和当前流。P0 已追加 K/V，调用时不重复写入。缩放为 1，num_splits 为 0 时自动选择，每个查询头预留一个 FP32 LSE。多分片时额外预留分片的 FP32 LSE 和输出，工作区各区段按 256 字节对齐。该设置依照 Mars HPCC 3.8.2.5 验证，不能据此推断 MACA 行为。比较不同构建要使用同一批输入，并分别核验回放命中、与 eager 的差异以及真实吞吐。
 
 ### Mars 分片扫描
 
-在启用 hcFlashAttn 的 Mars 构建中，设置下列变量后启动新进程。构建图时解析参数，回放时保持分片数固定。未设置或 0 按下表选择，显式值范围为 1 至 32。其他实现仅接受 0。示例用于 E2B 长文本实验。
+模型将 num_splits 设为 0，交给 InfiniOps 根据设备和布局选择。回放时分片数固定。手动扫描由独立微基准完成。
 
 ```bash
-export INFINILM_GEMMA4_NATIVE_DECODE=1
-export INFINILM_GEMMA4_FA_SLIDING_SPLITS=32
-export INFINILM_GEMMA4_FA_GLOBAL_SPLITS=12
 INFINILM_REQUIRE_DEVICE_GRAPH=1 python scripts/gemma4_eval/run.py performance --device mars --graph \
   --model /data/models/gemma-4-E2B-it --eval-root /data/eval_gemma4 --output results/fa32-12
 ```
@@ -45,7 +40,7 @@ INFINILM_REQUIRE_DEVICE_GRAPH=1 python scripts/gemma4_eval/run.py performance --
 | E2B、E4B | 8 / 1 或 2 | 4096 | 32 / 12 |
 | 31B | 32 / 滑窗 16、全局 4 | 2048 | 16 / 3 |
 
-InfiniOps 通过 C++ 宏选择后端配置。只有 Mars 构建同时定义 `WITH_MARS` 和 `INFINIOPS_MARS_HC_FLASH` 时才编译上表。模型显式指定的分片数优先。自动模式在构造算子时查询设备名，型号、头数、头维、缓存容量或窗口不匹配时使用 1。回放时不再查询。未开启 hcFlashAttn 的 Mars 和 MACA 均沿用通用路径，分片参数保持 0。
+InfiniOps 通过 C++ 宏选择后端配置。只有 Mars 构建同时定义 `WITH_MARS` 和 `INFINIOPS_MARS_HC_FLASH` 时才编译上表。自动模式在构造算子时查询设备名，型号、头数、头维、缓存容量或窗口不匹配时使用 1。回放时不再查询。未开启 hcFlashAttn 的 Mars 和 MACA 均使用分段图。
 
 在 InfiniOps 根目录执行下列命令复现单算子扫描。默认采用 E2B 的 8 个查询头、1 个 KV 头，缓存容量 4096。可用第三个参数指定 E4B（8 个查询头、2 个 KV 头、容量 4096）或 31B（32 个查询头、滑窗 16 个 KV 头、全局 4 个 KV 头、容量 2048）。窗口长度分别为 512 和 1024。每组只捕获一次，按不同有效长度回放，包括满缓存后重回 17。CSV 各列为头维、分片数、长度、工作区字节数、相对单分片最大绝对差和回放中位耗时（微秒）。退出码检查运行错误、非有限值和尾部保护区；检查数值差异还需查看 CSV。
 
@@ -72,18 +67,15 @@ done
 
 ### Mars X203 单行 BF16 GEMV 实验
 
-生产路径使用 hcBLAS 的 `hcblasGemmStridedBatchedEx`，单行 BF16 投影由库内部选择 GEMV。已移除自写 GEMV 的生产分发和环境变量。历史整模型实验可在 InfiniOps 提交 `a13b6ba` 查看，当前版本的自写内核仅供 `tests/mars_gemv.cu` 微基准使用。
-
-在 InfiniOps 根目录运行微基准。每个形状先测 hcBLAS，再测 5 种线程分组和 3 种固定 K 配置。每次计时回放 5 张图，每张图含 10 次投影，取 5 轮中位数。GB/s 按权重字节数除以时间计算，重复读相同权重可能命中缓存，不能直接当作显存带宽。
+生产路径使用 hcBLAS。自写 GEMV 仅保留在历史提交中，InfiniOps `a13b6ba` 可复现早期实验。当前微基准只比较厂商接口，在 InfiniOps 根目录编译。
 
 ```bash
-htcc -std=c++17 -O3 -Wno-deprecated-declarations -Isrc -I/opt/hpcc/include tests/mars_gemv.cu -L/opt/hpcc/lib -lhcblas -o mars_gemv
-for seed in 42 43 44; do ./mars_gemv "$seed" >"seed$seed.csv" || exit 1; done
+htcc -std=c++17 -O3 -I/opt/hpcc/include tests/mars_gemv.cu -L/opt/hpcc/lib -lhcblas -o mars_gemv
 ```
 
 #### P3 补测 · 直接调用 hcBLAS GEMV（2026-12-19）
 
-Mars X203，HPCC 3.8.2.5。保留框架的 hcblasGemmStridedBatchedEx。使用上面的微基准可执行文件，运行 `for s in 42 43 44 45 46; do ./mars_gemv "$s" vendor >"$s.csv" || exit 1; done`。另用 `/opt/hpcc/bin/hcTracer --odname trace ./mars_gemv 42 vendor` 检查内核。原始记录位于本地 `Mars_Graph_20261219/GEMV/vendor`。
+Mars X203，HPCC 3.8.2.5。保留框架的 hcblasGemmStridedBatchedEx。使用上面的微基准可执行文件，运行 `for s in 42 43 44 45 46; do ./mars_gemv "$s" >"$s.csv" || exit 1; done`。另用 `/opt/hpcc/bin/hcTracer --odname trace ./mars_gemv 42` 检查内核。原始记录位于本地 `Mars_Graph_20261219/GEMV/vendor`。
 
 BF16 输入和输出，单批，权重按列主序 [K,N] 转置，alpha=1、beta=0。按表头顺序测量，指针数组提前放入设备。表中单位为 µs，取五个种子各自耗时中位数的中位数。
 
@@ -105,8 +97,7 @@ BF16 输入和输出，单批，权重按列主序 [K,N] 转置，alpha=1、beta
 使用同一 Release SDK 编译和运行。下面命令针对 HPCC 3.8.2.5 单卡、单行、无其他 GPU 任务的原生 FA 图。E2B 与 E4B 使用容量 4096，31B 使用 2048。按实际路径指定 trace 文件。
 
 ```bash
-export INFINILM_GEMMA4_NATIVE_DECODE=1 INFINILM_REQUIRE_DEVICE_GRAPH=1
-unset INFINILM_GEMMA4_FA_SLIDING_SPLITS INFINILM_GEMMA4_FA_GLOBAL_SPLITS
+export INFINILM_REQUIRE_DEVICE_GRAPH=1
 P=scripts/gemma4_eval/mars_decode_profile.py
 /opt/hpcc/bin/hcTracer --odname e4trace python "$P" probe /data/models/gemma-4-E4B-it --eval-root /data/eval_gemma4 --cache-len 4096
 python "$P" report E4B e4trace/tracer_out-*.json E4B-profile.csv
@@ -144,7 +135,7 @@ g++ -std=c++17 -Isrc -fsyntax-only -DWITH_METAX=1 tests/mars_split_policy.cc
 | 511 | 511 | 512 | [0,512) | [0,512) |
 | 512 | 512 | 513 | [1,513) | [0,513) |
 
-P0 复用 InfiniOps 的 `ReshapeAndCacheFlash`，语义对齐 vLLM 的 `_custom_ops.reshape_and_cache_flash`。在图预热和录制时，非共享层传入 BF16 K/V [1,H,D]、设备 int64 slot_mapping [1]，以及两块从 [1,H,S,D] 转为 [1,S,H,D] 的零拷贝视图。物理存储仍按头排列。auto 模式不量化，沿用框架静态后端的空 scale 描述。设备读取 slot 后按步幅写入 K 和 V，同一条流保证写后再读。单行时 slot 等于 past。GPU 不检查正数越界，依赖框架在提交前验证。只构建公共 API 的旧配置仍用主机调度的两次 Copy，须用更新的 ops_metax_gemma4.json 重编译并加载对应库。
+P0 复用 InfiniOps 的 `ReshapeAndCacheFlash`，语义对齐 vLLM 的 `_custom_ops.reshape_and_cache_flash`。在图预热和录制时，非共享层传入 BF16 K/V [1,H,D]、设备 int64 slot_mapping [1]，以及两块从 [1,H,S,D] 转为 [1,S,H,D] 的零拷贝视图。物理存储仍按头排列。auto 模式不量化，沿用框架静态后端的空 scale 描述。设备读取 slot 后按步幅写入 K 和 V，同一条流保证写后再读。单行时 slot 等于 past。GPU 不检查正数越界，依赖框架在提交前验证。只构建公共 API 的旧配置仍用主机调度的两次 Copy，须按设备使用 ops_mars_gemma4.json 或 ops_metax_gemma4.json 重编译并加载对应库。
 
 共享层只读取源层的缓存。录制时若直接执行 narrow 并把生成的地址放进图，每次回放都会写入槽 0。现在 get_compiled 先验证 CPU 长度、行号和槽号，确认 total=past+1，再更新计划持有的 past。主机段执行时读取该值，重新构造视图。所有操作由同一 rank worker 串行调度。
 
@@ -196,4 +187,4 @@ INFINICORE_DISABLE_DEVICE_GRAPH_SEGMENTS=1 python scripts/gemma4_eval/run.py per
 
 ## 后续工作
 
-当前范围是 BF16、TP=1、静态单行、稠密模型。多模态编码与 prefill 仍走 eager，MoE、TP 和多行缓存没有启用此计划。[实验记录](gemma4_experiments.md) 跟踪验证状态。下一步可在 InfiniOps 提供读取设备端长度的静态 KV 注意力算子，保留分组查询、缩放 1.0、滑窗与共享 KV 语义，再测减少主机段的收益。
+当前范围是 BF16、TP=1、静态单行、稠密模型。多模态编码与 prefill 仍走 eager，MoE、TP 和多行缓存没有启用此计划。[实验记录](gemma4_experiments.md) 跟踪验证状态。

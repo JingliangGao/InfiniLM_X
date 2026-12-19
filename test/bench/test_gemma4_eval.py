@@ -293,7 +293,7 @@ def test_graph_option_tracks_actual_execution(benchmark, monkeypatch, tmp_path):
     }
 
 
-@pytest.mark.parametrize("down", ["b16gemvt_kernel", "mars_gemv::FixedGemv"])
+@pytest.mark.parametrize("down", ["b16gemvt_kernel", "b16gemvt_wave_kernel"])
 def test_mars_down_projection_profile(benchmark, down):
     from mars_decode_profile import classify
 
@@ -315,3 +315,12 @@ def test_mars_down_projection_profile(benchmark, down):
     assert labels.count("MLP down") == labels.count("PLE down") == 42
     assert labels.count("QKV/O") == 84
     assert labels[-1] == "LM head"
+
+
+def test_gemma4_backend_operator_profiles():
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    mars = json.loads((docs / "ops_mars_gemma4.json").read_text(encoding="utf8"))
+    metax = json.loads((docs / "ops_metax_gemma4.json").read_text(encoding="utf8"))
+    assert mars.pop("flash_attn_with_kvcache") == {"implementations": [1]}
+    assert metax.pop("flash_attn_with_kvcache") == {"public_api_only": True}
+    assert mars == metax

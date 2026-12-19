@@ -34,7 +34,10 @@ InfiniLM creates host input tensors via `from_list` before transfer. Rebuild
 InfiniLM after changing InfiniRT because its headers select enabled devices
 at compile time. Install all components into the same prefix.
 
-Both platforms use the operator selection in `docs/ops_metax_gemma4.json`.
+MetaX uses `docs/ops_metax_gemma4.json` with segmented graph replay.
+Mars uses `docs/ops_mars_gemma4.json`. Add `-DINFINIOPS_MARS_HC_FLASH=ON`
+to enable native BF16 decode attention with hcFlashAttn. The default is
+segmented replay. Rebuild and restart the process when switching providers.
 For Mars, set the following InfiniOps CMake options from the InfiniLM root
 in an HPCC environment with `htcc` on PATH.
 
@@ -42,7 +45,7 @@ in an HPCC environment with `htcc` on PATH.
 OPS_SRC="$PWD/third_party/InfiniCore/submodules/InfiniOps"
 cmake -S "$OPS_SRC" -B build/ops-mars -DWITH_MARS=ON \
     -DCMAKE_CXX_COMPILER="$OPS_SRC/scripts/htcc_wrapper.sh" \
-    -DINFINI_OPS_OPS="$PWD/docs/ops_metax_gemma4.json" \
+    -DINFINI_OPS_OPS="$PWD/docs/ops_mars_gemma4.json" \
     -DINFINI_RT_ROOT="$INFINI_ROOT" -DCMAKE_INSTALL_PREFIX="$INFINI_ROOT"
 cmake --build build/ops-mars -j 8
 cmake --install build/ops-mars
