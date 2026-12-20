@@ -1,4 +1,4 @@
-"""Run one isolated Mars graph regression. Generate the eager baseline first."""
+"""Run one isolated Mars or MetaX graph regression. Generate the eager baseline first."""
 
 import argparse
 import ctypes
@@ -12,13 +12,14 @@ from runners import NativeRunner
 from workloads import Case, Workloads
 
 
-def free_memory():
+def free_memory(device):
     free, total = ctypes.c_size_t(), ctypes.c_size_t()
-    status = ctypes.CDLL("libhcruntime.so").hcMemGetInfo(
-        ctypes.byref(free), ctypes.byref(total)
-    )
+    prefix = {"mars": "hc", "metax": "mc"}[device]
+    runtime = ctypes.CDLL(f"lib{prefix}runtime.so")
+    query = getattr(runtime, f"{prefix}MemGetInfo")
+    status = query(ctypes.byref(free), ctypes.byref(total))
     if status:
-        raise RuntimeError(f"hcMemGetInfo failed: {status}")
+        raise RuntimeError(f"{prefix}MemGetInfo failed: {status}")
     return free.value
 
 
@@ -36,6 +37,7 @@ def loaded_libraries():
                 for k in (
                     "libinfiniops.so",
                     "libhcFlashAttn",
+                    "libmcFlashAttn",
                     "_infinilm.",
                     "libinfinilm_runtime",
                 )
@@ -78,6 +80,7 @@ def check(args, runner):
     report = {
         "cache_len": args.cache_len,
         "model": str(args.model),
+        "device": args.device,
         "rounds": args.rounds if graph else 0,
         "cases": {},
         "free_bytes": [],
@@ -157,22 +160,23 @@ def check(args, runner):
         mode = args.mode
         steps = 7 + passes * sum(count - 1 for _, count, _ in sequence)
         prefills = 1 + passes * len(sequence)
-        report["free_bytes"].append(free_memory())
+        report["free_bytes"].append(free_memory(args.device))
         for i in range(args.rounds):
             run(short, 8)
             if (i + 1) % 10 == 0 or i + 1 == args.rounds:
-                report["free_bytes"].append(free_memory())
+                report["free_bytes"].append(free_memory(args.device))
         report["execution"] = runner.execution
         print(runner.execution, report["free_bytes"], flush=True)
         required = {mode: steps + 7 * args.rounds, "eager": prefills + args.rounds}
         actual = {k: v["steps"] for k, v in runner.execution.items()}
         if actual != required:
             raise RuntimeError(f"expected execution counts {required}, got {actual}")
-        if (
-            mode == "device_graph"
-            and runner.execution[mode]["example"]["device_graph_segments"] != 1
-        ):
-            raise RuntimeError("expected exactly one device graph segment")
+        if mode == "device_graph":
+            example = runner.execution[mode]["example"]
+            if example["device_graph_segments"] != 1 or example["host_segments"] != 0:
+                raise RuntimeError(
+                    "expected one device graph segment and no host segments"
+                )
     (root / f"{args.mode}.json").write_text(json.dumps(report, indent=2))
     if graph:
         required_fields = ["first_equal"]
@@ -189,6 +193,7 @@ def check(args, runner):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--device", choices=["mars", "metax"], default="mars")
     parser.add_argument(
         "mode", choices=["eager", "mixed_graph", "device_graph", "host_replay"]
     )
@@ -206,7 +211,7 @@ def main():
     elif graph:
         os.environ.pop("INFINICORE_DISABLE_DEVICE_GRAPH_SEGMENTS", None)
         os.environ["INFINILM_REQUIRE_DEVICE_GRAPH"] = "1"
-    runner = NativeRunner(args.model, "mars", 1, args.cache_len, graph=graph)
+    runner = NativeRunner(args.model, args.device, 1, args.cache_len, graph=graph)
     try:
         check(args, runner)
     finally:

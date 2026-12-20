@@ -7,7 +7,7 @@
 
 ## 静态 Decode 路径选择
 
-默认构建使用 P0 分段图。Mars 构建启用 hcFlashAttn 并注册 FlashAttnWithKvcache 实现 1 时，Gemma 4 在静态单行 BF16 图准备阶段自动选择原生 FA。仅适用于头维 256 或 512。普通 eager 不变。MACA 与未注册该实现的构建使用 P0。对比两条路径需分别构建 InfiniOps，切换后重启进程。原生 FA 的严格 logits 回归仍未通过。
+默认构建使用 P0 分段图。Mars 启用 hcFlashAttn 或 MetaX 启用 mcFlashAttn，并注册 `FlashAttnWithKvcache` 实现 1 后，静态单行 BF16 图解码可以使用原生 FA。要求头维为 256 或 512，有设备端 KV 槽位写入实现和总长度张量。若 KV 写入需要推迟到回放，仍使用 P0，避免读取尚未更新的缓存。普通 eager 路径不变。对比两条路径需分别构建 InfiniOps，切换后重启进程。原生 FA 的严格 logits 回归仍未通过。26B MoE 的专家并行评测保持关闭图回放。
 
 P0 写完当前槽位，P1 从设备上的 int32 总长度读出 end。全局层读取 [0, end)，滑窗层读取 [max(0, end - W), end)。传给接口的左侧范围是 W - 1，另一个位置由当前 token 占用。KV 仍按头连续存储，视图转换不复制。共享层只读缓存。
 
@@ -24,7 +24,33 @@ GEMMA4_DEVICE=mars python -m pytest -q test/models/gemma4/test_graph_decode.py
 
 在上述实现 1 的构建中，给 InfiniOps 的 CMake 配置追加 `-DINFINIOPS_MARS_HC_FLASH=ON`，并指定 `docs/ops_mars_gemma4.json` 作为算子配置。该选项默认关闭，仅 Mars 生效。需 HPCC 的 flash_attn/flash_attn.h 和 libhcFlashAttn.so。核对进程实际加载的 libinfiniops.so 路径与 hcFlashAttn 依赖。
 
-原生路径直接调用 C++ mha_fwd_kvcache，使用现有 KV 的步长、设备长度和当前流。P0 已追加 K/V，调用时不重复写入。缩放为 1，num_splits 为 0 时自动选择，每个查询头预留一个 FP32 LSE。多分片时额外预留分片的 FP32 LSE 和输出，工作区各区段按 256 字节对齐。该设置依照 Mars HPCC 3.8.2.5 验证，不能据此推断 MACA 行为。比较不同构建要使用同一批输入，并分别核验回放命中、与 eager 的差异以及真实吞吐。
+原生路径直接调用 C++ mha_fwd_kvcache，使用现有 KV 的步长、设备长度和当前流。P0 已追加 K/V，调用时不重复写入。缩放为 1，num_splits 为 0 时自动选择，每个查询头预留一个 FP32 LSE。多分片时额外预留分片的 FP32 LSE 和输出，工作区各区段按 256 字节对齐。此调用共用于 HPCC 3.8.2.5 和 MACA 3.10.2.6。比较不同构建要使用同一批输入，并分别核验回放命中、与 eager 的差异以及真实吞吐。
+
+### MetaX C550 原生 mcFlashAttn
+
+从 InfiniLM 根目录配置 InfiniOps，使用已安装 MetaX 版 InfiniRT、InfiniCCL 的独立 SDK。保持构建、链接与运行时前缀一致。MACA 3.10.2.6 需要 cu-bridge 头文件和配套 OpenMP 运行库。
+
+```bash
+OPS="$PWD/third_party/InfiniCore/submodules/InfiniOps"
+export CPLUS_INCLUDE_PATH="$MACA_PATH/tools/cu-bridge/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+export LD_LIBRARY_PATH="$INFINI_ROOT/lib:$MACA_PATH/lib:$MACA_PATH/mxgpu_llvm/lib:$LD_LIBRARY_PATH"
+cmake -S "$OPS" -B build/ops-metax-fa -DCMAKE_BUILD_TYPE=Release \
+  -DWITH_CPU=ON -DWITH_METAX=ON -DINFINIOPS_METAX_MC_FLASH=ON \
+  -DCMAKE_CXX_COMPILER="$OPS/scripts/mxcc_wrapper.sh" \
+  -DOpenMP_CXX_LIB_NAMES=omp -DOpenMP_omp_LIBRARY="$MACA_PATH/mxgpu_llvm/lib/libomp.so" \
+  -DINFINI_OPS_OPS="$PWD/docs/ops_metax_gemma4.json" \
+  -DINFINI_RT_ROOT="$INFINI_ROOT" -DCMAKE_INSTALL_PREFIX="$INFINI_ROOT"
+cmake --build build/ops-metax-fa -j8
+cmake --install build/ops-metax-fa
+g++ -std=c++17 -DWITH_METAX -I"$INFINI_ROOT/include" -I"$MACA_PATH/include" "$OPS/tests/static_decode_replay.cc" -L"$INFINI_ROOT/lib" -linfiniops -linfinirt -o replay
+for s in 0 3 8 12 24; do ./replay "$s" || exit 1; done
+g++ -std=c++17 -O2 -DWITH_METAX -I"$OPS/src" -I"$MACA_PATH/include" "$OPS/tests/native_flash_splits.cc" -L"$MACA_PATH/lib" -lmcFlashAttn -lmcruntime -o scan
+for m in E2B E4B 31B; do for d in 256 512; do ./scan "$d" scan "$m" > "$m-$d.csv"; done; done
+```
+
+重新编译 InfiniLM 后，用统一 performance 命令传入 `--device metax --graph`。检查每步报告为 `device_graph`、设备段为 1、主机段为 0。仅设置严格模式不能排除分段图。按文末稳定性测试顺序执行 eager、device_graph、host_replay，均加 `--device metax`。P0 对照用独立的 OFF 构建运行 mixed_graph。
+
+C550 分片按设备名、Q 头数、KV 头数、头维、容量和左窗精确匹配。E2B、E4B 的 4096 缓存用滑窗 24、全局 8，31B 的 2048 缓存用滑窗 12、全局 3。其他布局回退到 1。仅在构造时查询设备。MACA 实测仍有相对 eager 的数值差异，保持默认关闭。
 
 ### Mars 分片扫描
 
@@ -40,12 +66,12 @@ INFINILM_REQUIRE_DEVICE_GRAPH=1 python scripts/gemma4_eval/run.py performance --
 | E2B、E4B | 8 / 1 或 2 | 4096 | 32 / 12 |
 | 31B | 32 / 滑窗 16、全局 4 | 2048 | 16 / 3 |
 
-InfiniOps 通过 C++ 宏选择后端配置。只有 Mars 构建同时定义 `WITH_MARS` 和 `INFINIOPS_MARS_HC_FLASH` 时才编译上表。自动模式在构造算子时查询设备名，型号、头数、头维、缓存容量或窗口不匹配时将 `num_splits` 设为 1，仍使用同一个原生实现。回放时不再查询。未开启 hcFlashAttn 的 Mars 和 MACA 均使用分段图。
+分片表按后端编译。Mars 需要同时定义 `WITH_MARS` 和 `INFINIOPS_MARS_HC_FLASH`，MetaX 需要同时定义 `WITH_METAX` 和 `INFINIOPS_METAX_MC_FLASH`。自动模式只在构造算子时查询设备名。设备型号、头数、头维、缓存容量或窗口与表中配置不匹配时，原生实现将 `num_splits` 设为 1。若未注册相应的原生实现，框架使用分段图。
 
 在 InfiniOps 根目录执行下列命令复现单算子扫描。默认采用 E2B 的 8 个查询头、1 个 KV 头，缓存容量 4096。可用第三个参数指定 E4B（8 个查询头、2 个 KV 头、容量 4096）或 31B（32 个查询头、滑窗 16 个 KV 头、全局 4 个 KV 头、容量 2048）。窗口长度分别为 512 和 1024。每组只捕获一次，按不同有效长度回放，包括满缓存后重回 17。CSV 各列为头维、分片数、长度、工作区字节数、相对单分片最大绝对差和回放中位耗时（微秒）。退出码检查运行错误、非有限值和尾部保护区；检查数值差异还需查看 CSV。
 
 ```bash
-g++ -std=c++17 -O2 -Isrc -I/opt/hpcc/include -L/opt/hpcc/lib tests/mars_flash_splits.cc -lhcFlashAttn -lhcruntime -o scan
+g++ -std=c++17 -O2 -Isrc -I/opt/hpcc/include -L/opt/hpcc/lib tests/native_flash_splits.cc -lhcFlashAttn -lhcruntime -o scan
 for s in 1 2 4 8 16 32 3 6 12 24; do
   for d in 256 512; do
     ./scan "$d" "$s" > "$d-$s.csv" || exit 1
@@ -105,12 +131,20 @@ python "$P" report E4B e4trace/tracer_out-*.json E4B-profile.csv
 
 分析器按相邻 hcGraphLaunch 分步，排除首次和无后续边界的末次。设备事件来自此版本的类别 1，时间戳单位纳秒。按内核名识别 FA、Norm、RoPE 等，按 Gemma 4 执行顺序区分 MLP、逐层嵌入、注意力投影和词表投影。若更改融合方式、后端或并发设置，请重新核验事件布局。跟踪中的启动间隔只用于分析，正式计时需关闭跟踪。
 
-在 InfiniOps 根目录编译策略测试。三条命令分别检查 Mars 原生 FA、Mars 通用路径与 MACA 的参数选择，不需要 GPU。
+在 InfiniOps 根目录编译策略测试。以下命令分别检查两个后端开启和关闭原生 FA 的参数选择，不需要 GPU。
 
 ```bash
-g++ -std=c++17 -Isrc -fsyntax-only -DWITH_MARS=1 -DINFINIOPS_MARS_HC_FLASH=1 tests/mars_split_policy.cc
-g++ -std=c++17 -Isrc -fsyntax-only -DWITH_MARS=1 tests/mars_split_policy.cc
-g++ -std=c++17 -Isrc -fsyntax-only -DWITH_METAX=1 tests/mars_split_policy.cc
+g++ -std=c++17 -Isrc -fsyntax-only -DWITH_MARS=1 -DINFINIOPS_MARS_HC_FLASH=1 tests/static_decode_policy.cc
+g++ -std=c++17 -Isrc -fsyntax-only -DWITH_MARS=1 tests/static_decode_policy.cc
+g++ -std=c++17 -Isrc -fsyntax-only -DWITH_METAX=1 tests/static_decode_policy.cc
+g++ -std=c++17 -Isrc -fsyntax-only -DWITH_METAX=1 -DINFINIOPS_METAX_MC_FLASH=1 tests/static_decode_policy.cc
+```
+
+安装匹配的 InfiniRT 后，还可在 InfiniOps 根目录检查公共接口的头维、精度和批次限制。该测试只构造张量元数据，不申请设备内存。它不验证原生库是否已注册或回放结果是否正确。
+
+```bash
+g++ -std=c++17 -DNDEBUG -Isrc -I"$INFINI_ROOT/include" tests/static_decode_metadata.cc -L"$INFINI_ROOT/lib" -linfinirt -o check_decode_metadata
+LD_LIBRARY_PATH="$INFINI_ROOT/lib:${LD_LIBRARY_PATH:-}" ./check_decode_metadata
 ```
 
 ## 沿一条请求读代码

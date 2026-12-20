@@ -504,9 +504,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         }
     }
 
-    // Use the registered Mars static kernel only after the device slot write.
-    if (slot_writer && dev_type == DeviceType::kMars && (head_dim_ == 256 || head_dim_ == 512)
-        && attn_meta.total_sequence_lengths) {
+    // The slot writer is restricted to single-row BF16 graph decode on Mars and MetaX.
+    // Only read the cache here after the device write. Pending KV uses segmented replay.
+    if (slot_writer && (head_dim_ == 256 || head_dim_ == 512) && attn_meta.total_sequence_lengths) {
         constexpr size_t static_decode = 1;
         const auto indices = infini::ops::FlashAttnWithKvcache::active_implementation_indices(runtime.device().type());
         if (std::find(indices.begin(), indices.end(), static_decode) != indices.end()) {

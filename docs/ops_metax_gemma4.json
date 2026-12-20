@@ -73,7 +73,9 @@
     "public_api_only": true
   },
   "flash_attn_with_kvcache": {
-    "public_api_only": true
+    "implementations": [
+      1
+    ]
   },
   "fused_add_rms_norm": {
     "implementations": [
