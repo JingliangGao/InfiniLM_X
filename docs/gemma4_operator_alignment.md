@@ -91,3 +91,28 @@ pytest -v test/models/gemma4/
 | `gemma-4-26B-A4B-it` (MoE) | `tp=1` (单卡 C550) | Text **`20/20`**；Image **`3/3`** | Text `2.764s` / **`46.31 tok/s`**<br>Image `2.973s` / **`43.06 tok/s`** | `256->128`: TTFT `293.5ms`, TPOT `21.40ms`, Decode **`46.72 tok/s`**<br>`2048->128`: TTFT `855.6ms`, TPOT `19.48ms`, Decode **`51.33 tok/s`** |
 
 ※ **E2B `18/20` 差异说明**：`text_prompts.json` 中 `text-007` 等 2 条对 E2B 原版 `transformers` 模型以 `temperature=0.0` greedy 推理会输出中文数字（如“四”）或简写变体，导致严格子串 `expected_contains` 未命中；我们已直接比对 HF E2B eager 参考输出与 InfiniLM greedy 输出，**20/20 逐条完全一致**，非推理精度缺陷。
+
+## 6. CPU 与 NVIDIA 可选融合路径
+
+以下对照以 Transformers 5.20.2 的 `transformers/models/gemma4/modeling_gemma4.py` 为准。T 表示 FP16、BF16 或 FP32，输入与输出同设备。N 是 token 数，H 是查询头数，G 是 KV 头数，D 是头维度，S 是已选取的缓存长度，X 表示末维是隐藏维度的张量。R 表示带给定权重和 epsilon 的 RMSNorm。GELU 使用 tanh 近似。
+
+| InfiniOps 算子 | HF 类或函数 | InfiniLM 调用位置 | 输入参数 | 输出及语义 |
+| --- | --- | --- | --- | --- |
+| GeluTanhAndMul | Gemma4TextMLP.forward | `gemma4_text.cpp` | gate 与 up 拼成 [...,2F] | [...,F] T，GELU(gate) × up |
+| GeluTanhMul | Gemma4TextExperts.forward、Gemma4TextDecoderLayer.forward | `gemma4_moe.cpp`、`gemma4_text.cpp` | 两个 X | X T，允许复用 gate 存储 |
+| GemvGateUpGeluTanhMul | Gemma4TextMLP.forward | `gemma4_text.cpp` | 单向量 [K]，两份无偏置权重 [F,K] | [F] T，合并两次投影和门控 |
+| GemvGeluTanhMul | Gemma4TextDecoderLayer.forward | `gemma4_text.cpp` | 单向量 [K]，权重 [F,K]，up [F] | [F] T，合并一次投影与逐层输入门控 |
+| FusedRmsNormAdd | Gemma4RMSNorm.forward、Gemma4TextDecoderLayer.forward | `rmsnorm.cpp` | x、残差 r、可选权重、epsilon | r 原位更新为 r + R(x)，X T |
+| FusedAddRmsNormScale | Gemma4TextDecoderLayer.forward | `rmsnorm.cpp` | x、r、可选权重、epsilon、scale | r 原位更新为 (x+r) × scale，x 更新为 R(r)，均为 X T |
+| FusedRmsNormAddRmsNorm | Gemma4TextDecoderLayer.forward | `gemma4_text.cpp` | x、r、两份权重、两个 epsilon、scale | r 更新为 (r+R1(x)) × scale，输出 R2(r)，均为 X T |
+| FusedQkvNormRopeCache | Gemma4TextAttention.forward、apply_rotary_pos_emb | `gemma4_attention.cpp` | Q [N,H,D]、权重、可选 K [N,G,D] 及权重、可选 V [N,G,D]、旋转表 [P,D]、位置 int64[N]、epsilon、缓存偏移 | 依次传入可写的 K/V 缓存 [G,容量,D] 和 Q 输出 [N,H,D]，均为 T。共享 KV 时只计算 Q |
+| FusedDecodeAttention | Gemma4TextAttention.forward、eager_attention_forward | `gemma4_attention.cpp` | Q [H,D]、K/V [G,S,D]、scale | 单步输出 [H,D] T。调用方已选定窗口，S 超过 4096 时沿用分步计算 |
+
+### 构建及验证边界
+
+- [NVIDIA 融合构建清单](ops_nvidia_gemma4_fusion.json) 供构建配套 InfiniOps 时作为 `INFINI_OPS_OPS` 使用。生成的头文件和运行时动态库须来自同一次构建。老 SDK 缺少融合接口或当前设备未注册相应实现时使用原有设备算子。QKV 接口通过 `INFINI_OPS_FUSED_QKV_NORM_ROPE_CACHE_OUTPUTS_LAST` 识别。更新 SDK 后重新构建框架。
+- MetaX 仍使用原设备路径。三仓各自的构建、格式化、测试和子模块指针独立维护。此表没有给出 C550 性能数据。
+- 多行静态缓存要求明确指定物理行。位置决定旋转表行，缓存偏移决定写入起点。调用方应提供有效位置。动态位置越界时算子跳过该 token 的写入。不同 dtype 的 KV 缓存会被拒绝。
+- NVIDIA 低精度视觉 RoPE 仅在配套实现 1 存在时选择逐项舍入。单 KV 头预填充按查询头分批，K 和 V 通过只读视图共享存储。
+- 对照时记录注意力与专家后端。Transformers 的 `attn_implementation="eager"` 与 `transformers/integrations/moe.py` 中的 `grouped_mm_experts_forward` 可同时启用。具有 Cast 实现的 CPU 和 NVIDIA 分组路径保留 FP32 路由权重，以 Top-K 顺序用 FP32 累加后再转换。该路径仍有主机分桶。MetaX 的 RoutedExperts 路径单独验证。
+- 逐 token 结果需标明 HF 和框架是否使用 KV 缓存。比较完整生成序列，包括提前停止和多余 token。执行 `python -m pytest -q -rs test/runtime/test_checkpoint_raw_loading.py test/runtime/test_chunked_prefill_sched.py test/models/gemma4`，缺少权重导致的跳过单独列出。

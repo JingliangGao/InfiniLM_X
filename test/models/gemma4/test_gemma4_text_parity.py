@@ -19,15 +19,7 @@ import unittest
 
 MAX_NEW_TOKENS = 8
 
-# Greedy argmax is only stable while the reference keeps a clear margin between
-# its two best candidates. bf16 weights plus different attention kernels move
-# logits by a few tenths, so a reference top-2 gap below this threshold is
-# treated as a precision-limited tie instead of a correctness failure.
-TIE_LOGIT_MARGIN = 0.5
-
-# Fixed prompt set: Chinese/English, math, code, and a long-form instruction.
-# The long prompt exceeds the 512-token sliding window when combined with its
-# generated tokens, so it also covers the hybrid sliding/full attention path.
+# Keep the fixed list stable. The sliding-window boundary is tested separately.
 PROMPTS = (
     "用一句话解释什么是机器学习：",
     "What is the capital of France? Answer in one word.",
@@ -67,8 +59,8 @@ def _model_path(env_name: str) -> str:
     return path
 
 
-class _Gemma4TextParity(unittest.TestCase):
-    MODEL_ENV = "GEMMA4_E2B_PATH"
+class _Gemma4TextParity:
+    MODEL_ENV: str
 
     @classmethod
     def setUpClass(cls):
@@ -83,11 +75,15 @@ class _Gemma4TextParity(unittest.TestCase):
         cls.torch = torch
         cls.tokenizer = AutoTokenizer.from_pretrained(cls.model_path)
         cls.reference = Gemma4ForConditionalGeneration.from_pretrained(
-            cls.model_path, dtype=torch.bfloat16, low_cpu_mem_usage=True
+            cls.model_path,
+            dtype=torch.bfloat16,
+            low_cpu_mem_usage=True,
+            attn_implementation="eager",
         ).eval()
         cls.engine = LLM(
             model_path=cls.model_path,
             device=os.environ.get("GEMMA4_DEVICE", "cuda"),
+            dtype="bfloat16",
             cache_type="static",
             max_batch_size=1,
             max_tokens=MAX_NEW_TOKENS,
@@ -112,93 +108,102 @@ class _Gemma4TextParity(unittest.TestCase):
         return list(output.prompt_token_ids)
 
     def reference_tokens(self, prompt_ids: list[int], count: int) -> list[int]:
+        pad_id = self.tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = self.tokenizer.eos_token_id
         with self.torch.no_grad():
             generated = self.reference.generate(
                 input_ids=self.torch.tensor([prompt_ids]),
                 max_new_tokens=count,
                 do_sample=False,
-                use_cache=True,
-                pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
+                use_cache=False,
+                pad_token_id=pad_id,
             )
         return generated[0][len(prompt_ids) :].tolist()
 
-    def reference_margin(
-        self, context_ids: list[int], first: int, second: int
-    ) -> float:
-        """Reference logit gap between two candidates at the end of `context_ids`."""
-        with self.torch.no_grad():
-            logits = (
-                self.reference(
-                    input_ids=self.torch.tensor([context_ids]), use_cache=False
-                )
-                .logits[0, -1]
-                .float()
-            )
-        return float(logits[first] - logits[second])
+    def assert_greedy_tokens(self, prompt_ids: list[int], actual: list[int]):
+        """Compare independent generations including early stops and EOS."""
+        expected = self.reference_tokens(prompt_ids, MAX_NEW_TOKENS)
+        self.assertTrue(expected, msg="Transformers generated no tokens.")
+        if actual == expected:
+            return
+        step = next(
+            (i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+            min(len(actual), len(expected)),
+        )
+        got = actual[step] if step < len(actual) else "<end>"
+        want = expected[step] if step < len(expected) else "<end>"
+        self.fail(
+            f"Greedy mismatch at step {step + 1}. InfiniLM {got}, Transformers {want}. "
+            f"Generated lengths {len(actual)} and {len(expected)}. "
+            f"InfiniLM IDs {actual}, Transformers IDs {expected}."
+        )
+
+    def check_prompt(self, prompt: str, *, min_prompt_tokens: int = 1):
+        prompt_ids = self.chat_prompt_ids(prompt)
+        templated = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        # Gemma4's chat template already includes the beginning-of-sequence token.
+        reference_prompt_ids = self.tokenizer(
+            templated, add_special_tokens=False
+        ).input_ids
+        self.assertEqual(
+            prompt_ids,
+            reference_prompt_ids,
+            msg="The chat template differs from the reference tokenizer.",
+        )
+        self.assertGreaterEqual(len(prompt_ids), min_prompt_tokens)
+        self.assert_greedy_tokens(
+            prompt_ids, list(self.last_output.outputs[0].token_ids)
+        )
 
     def test_fixed_prompt_greedy_parity(self):
-        ties = []
         for prompt in PROMPTS:
             with self.subTest(prompt=prompt):
-                prompt_ids = self.chat_prompt_ids(prompt)
-                templated = self.tokenizer.apply_chat_template(
-                    [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-                reference_prompt_ids = self.tokenizer(templated).input_ids
-                self.assertEqual(
-                    prompt_ids,
-                    reference_prompt_ids,
-                    msg="chat template drifted from the reference tokenizer",
-                )
+                self.check_prompt(prompt)
 
-                actual = list(self.last_output.outputs[0].token_ids)
-                self.assertTrue(actual, msg="InfiniLM generated no tokens")
-                expected = self.reference_tokens(prompt_ids, len(actual))
-                if actual == expected:
-                    continue
-
-                step = next(
-                    index
-                    for index, (got, want) in enumerate(zip(actual, expected))
-                    if got != want
-                )
-                margin = self.reference_margin(
-                    prompt_ids + actual[:step], expected[step], actual[step]
-                )
-                self.assertLess(
-                    margin,
-                    TIE_LOGIT_MARGIN,
-                    msg=(
-                        "greedy token mismatch\n"
-                        f"  prompt      : {prompt!r}\n"
-                        f"  step        : {step}\n"
-                        f"  infinilm    : {actual}\n"
-                        f"  transformers: {expected}\n"
-                        f"  reference logit gap: {margin:.3f}"
-                    ),
-                )
-                ties.append((prompt, step, margin))
-
-        for prompt, step, margin in ties:
-            print(
-                f"precision-limited tie: step {step}, reference gap {margin:.3f}, "
-                f"prompt {prompt!r}"
-            )
-        self.assertLessEqual(
-            len(ties),
-            len(PROMPTS) // 5,
-            msg=f"too many precision-limited ties: {ties}",
+    def test_past_sliding_window(self):
+        window = self.reference.config.text_config.sliding_window
+        prompt = "Remember the number 17. " + " fox" * window
+        self.check_prompt(
+            prompt + " What was the number?", min_prompt_tokens=window + 1
         )
 
 
-class Gemma4E2BTextParityTest(_Gemma4TextParity):
+class Gemma4E2BTextParityTest(_Gemma4TextParity, unittest.TestCase):
     MODEL_ENV = "GEMMA4_E2B_PATH"
 
 
-class Gemma4E4BTextParityTest(_Gemma4TextParity):
+class Gemma4E4BTextParityTest(_Gemma4TextParity, unittest.TestCase):
     MODEL_ENV = "GEMMA4_E4B_PATH"
+
+
+class GreedyParityContractTest(unittest.TestCase):
+    """Exercise the pass condition without loading either model."""
+
+    def test_length_and_token_mismatches(self):
+        for actual, expected, step in (
+            ([], [7], 1),
+            ([7], [7, 2], 2),
+            ([7, 2, 4], [7, 2], 3),
+            ([7, 0, 8], [7, 4, 8], 2),
+            (list(range(7)) + [9], list(range(8)), 8),
+        ):
+            with self.subTest(actual=actual, expected=expected):
+                case = Gemma4E2BTextParityTest()
+                case.reference_tokens = lambda ids, count, expected=expected: expected[
+                    :count
+                ]
+                with self.assertRaisesRegex(AssertionError, f"step {step}\\."):
+                    case.assert_greedy_tokens([10, 11], actual)
+
+    def test_matching_early_eos(self):
+        case = Gemma4E2BTextParityTest()
+        case.reference_tokens = lambda ids, count: [7, 2]
+        case.assert_greedy_tokens([10, 11], [7, 2])
 
 
 if __name__ == "__main__":
