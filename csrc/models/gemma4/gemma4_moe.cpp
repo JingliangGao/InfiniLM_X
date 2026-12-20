@@ -5,10 +5,12 @@
 #define INFINILM_HAS_ROUTED_EXPERTS 1
 #endif
 
+#include "../../execution/optional_fusion.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -40,6 +42,15 @@ infinilm::runtime::Tensor gpu_mul_scalar(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
+#if defined(INFINI_OPS_BASE_CAST_H_)
+void gpu_cast_into(infinilm::runtime::Runtime &runtime,
+                   const infinilm::runtime::Tensor &src,
+                   const infinilm::runtime::Tensor &dst) {
+    infinilm::execution::submit<infini::ops::Cast>(
+        runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()), src, dst);
+}
+#endif
+
 void gpu_add_inplace(infinilm::runtime::Runtime &runtime,
                      infinilm::runtime::Tensor &a,
                      const infinilm::runtime::Tensor &b) {
@@ -67,18 +78,19 @@ void gpu_gelu_tanh_inplace(infinilm::runtime::Runtime &runtime,
 void gpu_gelu_tanh_mul_inplace(infinilm::runtime::Runtime &runtime,
                                infinilm::runtime::Tensor &gate,
                                const infinilm::runtime::Tensor &up) {
+#if defined(INFINI_OPS_BASE_GELU_TANH_MUL_H_)
     const auto dev_type = runtime.device().type();
-    if (dev_type == infinilm::runtime::Device::Type::kCpu
-        || dev_type == infinilm::runtime::Device::Type::kNvidia) {
+    if (infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::GeluTanhMul>(dev_type)) {
         infinilm::execution::submit<infini::ops::GeluTanhMul>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             infini::ops::GeluTanhMul::DefaultConfig(dev_type),
             gate, up, gate);
         INFINILM_TRACE_OP(GeluTanhMul, gate);
-    } else {
-        gpu_gelu_tanh_inplace(runtime, gate);
-        gpu_mul_inplace(runtime, gate, up);
+        return;
     }
+#endif
+    gpu_gelu_tanh_inplace(runtime, gate);
+    gpu_mul_inplace(runtime, gate, up);
 }
 
 infinilm::runtime::Tensor gpu_rmsnorm_unscaled(infinilm::runtime::Runtime &runtime,
@@ -251,7 +263,11 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
     }
 
     auto h = gpu_rmsnorm_unscaled(runtime, hidden_states_2d, norm_ones_, rms_norm_eps_);
-    if (scaled_scale_) {
+    const auto device = runtime.device().type();
+    // HF rounds norm(x) * scale before applying the scalar. Combining the two
+    // factors changes expert selection for half precision and non-unit scales.
+    if (scaled_scale_ && device != infinilm::runtime::Device::Type::kNvidia
+        && device != infinilm::runtime::Device::Type::kCpu) {
         gpu_mul_inplace(runtime, h, scaled_scale_->view({1, hidden_size_}));
     } else {
         if (scale_.tensor()) {
@@ -354,10 +370,34 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
     }
 #endif
 
+    if (k == 0 || k > num_experts_ || routing.topk_indices.size() != n * k
+        || routing.topk_weights.size() != n * k
+        || std::any_of(routing.topk_indices.begin(), routing.topk_indices.end(),
+                       [this](int32_t e) { return e < 0 || static_cast<size_t>(e) >= num_experts_; })) {
+        throw std::invalid_argument("Gemma4 expert routing is incomplete or outside the expert bank");
+    }
+
+    // The device-dispatched provider above owns its reduction. In the grouped
+    // fallback, match Transformers grouped_mm's projection -> FP32 weighting
+    // and reduction in top-k order -> cast once. Keep minimal SDKs usable.
+#if defined(INFINI_OPS_BASE_CAST_H_)
+    const bool fp32_reduce = dtype_ != infinilm::runtime::DataType::kFloat32
+                          && infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::Cast>(runtime.device().type());
+#else
+    constexpr bool fp32_reduce = false;
+#endif
+
     // Decode fast path (N == 1): no gather/unpermute overhead, single reusable buffer y_e + in-place add.
     if (n == 1) {
         auto acc = infinilm::runtime::Tensor::empty(runtime, {1, hidden_size_}, dtype_);
         auto y_e = infinilm::runtime::Tensor::empty(runtime, {1, hidden_size_}, dtype_);
+#if defined(INFINI_OPS_BASE_CAST_H_)
+        infinilm::runtime::Tensor sum, weighted;
+        if (fp32_reduce) {
+            sum = infinilm::runtime::Tensor::empty(runtime, acc->shape(), infinilm::runtime::DataType::kFloat32);
+            weighted = infinilm::runtime::Tensor::empty(runtime, acc->shape(), sum->dtype());
+        }
+#endif
         for (size_t slot = 0; slot < k; ++slot) {
             const size_t e = static_cast<size_t>(routing.topk_indices[slot]);
             const float w = routing.topk_weights[slot];
@@ -368,6 +408,20 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
             auto up = gu2->narrow({{0, 1, 1}});
             gpu_gelu_tanh_mul_inplace(runtime, gate, up);
             auto w_dn_t = dn_bank->narrow({{0, e, 1}})->squeeze(0)->permute({1, 0});
+#if defined(INFINI_OPS_BASE_CAST_H_)
+            if (fp32_reduce) {
+                gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, 1.0F, y_e);
+                auto &dst = slot == 0 ? sum : weighted;
+                gpu_cast_into(runtime, y_e, dst);
+                infinilm::execution::submit<infini::ops::Mul>(
+                    runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+                    dst, static_cast<double>(w), dst);
+                if (slot != 0) {
+                    gpu_add_inplace(runtime, sum, dst);
+                }
+                continue;
+            }
+#endif
             if (slot == 0) {
                 gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, w, acc, 0.0F);
             } else {
@@ -375,6 +429,11 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
                 gpu_add_inplace(runtime, acc, y_e);
             }
         }
+#if defined(INFINI_OPS_BASE_CAST_H_)
+        if (fp32_reduce) {
+            gpu_cast_into(runtime, sum, acc);
+        }
+#endif
         return acc;
     }
 
@@ -392,7 +451,7 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
     std::vector<float> sorted_weights;
     std::vector<int64_t> inv_perm_k_major(nk, 0);
     sorted_tok_ids.reserve(nk);
-    sorted_weights.reserve(nk);
+    sorted_weights.resize(nk);
 
     struct ExpertSlice {
         size_t expert_id;
@@ -411,7 +470,7 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
             const size_t slot = pair_idx % k;
             const size_t sorted_pos = sorted_tok_ids.size();
             sorted_tok_ids.push_back(static_cast<int64_t>(tok));
-            sorted_weights.push_back(routing.topk_weights[pair_idx]);
+            sorted_weights[fp32_reduce ? slot * n + tok : sorted_pos] = routing.topk_weights[pair_idx];
             inv_perm_k_major[slot * n + tok] = static_cast<int64_t>(sorted_pos);
         }
         active_slices.push_back(ExpertSlice{e, offset, b.size()});
@@ -422,7 +481,8 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
     }
 
     auto sorted_tok_ids_gpu = i64_host_to_tensor(runtime, sorted_tok_ids, {nk});
-    auto sorted_weights_gpu = f32_host_to_tensor(runtime, sorted_weights, {nk, 1}, dtype_);
+    auto sorted_weights_gpu = f32_host_to_tensor(
+        runtime, sorted_weights, {nk, 1}, fp32_reduce ? infinilm::runtime::DataType::kFloat32 : dtype_);
     auto inv_perm_gpu = i64_host_to_tensor(runtime, inv_perm_k_major, {nk});
 
     auto all_x = infinilm::runtime::Tensor::empty(runtime, {nk, hidden_size_}, dtype_);
@@ -453,6 +513,29 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
         gpu_gemm_into(runtime, gemm_config_, gate, w_dn_t, 1.0F, y_e);
     }
 
+#if defined(INFINI_OPS_BASE_CAST_H_)
+    if (fp32_reduce) {
+        // Keep two [N,H] FP32 buffers instead of materializing [K,N,H].
+        auto tmp = infinilm::runtime::Tensor::empty(runtime, {n, hidden_size_}, dtype_);
+        auto sum = infinilm::runtime::Tensor::empty(runtime, tmp->shape(), infinilm::runtime::DataType::kFloat32);
+        auto weighted = infinilm::runtime::Tensor::empty(runtime, tmp->shape(), sum->dtype());
+        for (size_t slot = 0; slot < k; ++slot) {
+            auto ids = inv_perm_gpu->narrow({{0, slot * n, n}});
+            auto weights = sorted_weights_gpu->narrow({{0, slot * n, n}});
+            infinilm::execution::submit<infini::ops::Embedding>(
+                runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
+                ids, all_y, std::optional<int64_t>{}, std::optional<double>{}, 2.0, false, false, tmp);
+            auto &dst = slot == 0 ? sum : weighted;
+            gpu_cast_into(runtime, tmp, dst);
+            gpu_mul_inplace(runtime, dst, weights);
+            if (slot != 0) {
+                gpu_add_inplace(runtime, sum, dst);
+            }
+        }
+        gpu_cast_into(runtime, sum, tmp);
+        return tmp;
+    }
+#endif
     gpu_mul_inplace(runtime, all_y, sorted_weights_gpu);
     auto unperm = infinilm::runtime::Tensor::empty(runtime, {nk, hidden_size_}, dtype_);
     infinilm::execution::submit<infini::ops::Embedding>(

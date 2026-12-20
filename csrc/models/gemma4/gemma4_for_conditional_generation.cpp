@@ -323,14 +323,16 @@ void Gemma4ForConditionalGeneration::reset_cache(
     }
     auto &runtime = forward_context.require_runtime();
     infinilm::cache::validate_cache_runtime(runtime, rank);
-    cache_config_ = cache_config->unique_copy();
-
     const auto *static_cfg = dynamic_cast<const infinilm::cache::StaticKVCacheConfig *>(cache_config);
     if (nullptr == static_cfg) {
         throw std::runtime_error("Gemma4 reset_cache requires StaticKVCacheConfig");
     }
 
     const auto kv_cache_dtype = model_config_->get_kv_cache_dtype();
+    if (kv_cache_dtype != cfg_.dtype) {
+        throw std::invalid_argument("Gemma4 requires the KV cache to use the model dtype.");
+    }
+    cache_config_ = cache_config->unique_copy();
     auto &kv_cache_vec = forward_context.kv_cache_vec;
     kv_cache_vec.clear();
     kv_cache_vec.resize(cfg_.num_hidden_layers);

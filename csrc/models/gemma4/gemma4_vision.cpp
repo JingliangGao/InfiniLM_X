@@ -6,6 +6,7 @@
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -326,11 +327,26 @@ void Gemma4VisionRotaryCache::apply_2d_inplace(infinilm::runtime::Runtime &runti
                                                infinilm::runtime::Tensor &k,
                                                const infinilm::runtime::Tensor &pos_x,
                                                const infinilm::runtime::Tensor &pos_y) const {
+    const auto device = runtime.device().type();
+    auto config = infini::ops::RotaryEmbedding::DefaultConfig(device);
+#if defined(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX)
+    if (device == infinilm::runtime::Device::Type::kNvidia
+        && q->dtype() != infinilm::runtime::DataType::kFloat32) {
+        static const bool available = [] {
+            const auto indices = infini::ops::RotaryEmbedding::active_implementation_indices(
+                infinilm::runtime::Device::Type::kNvidia);
+            return std::find(indices.begin(), indices.end(), INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX) != indices.end();
+        }();
+        if (available) {
+            config.set_implementation_index(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX);
+        }
+    }
+#endif
     auto apply_dim = [&](const infinilm::runtime::Tensor &pos, int64_t dim_offset) {
         infinilm::execution::submit<infini::ops::RotaryEmbedding>(
             runtime,
             infinilm::execution::RecordingPolicy::AllowHostReplay,
-            infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
+            config,
             pos,
             q,
             std::optional<infinilm::runtime::Tensor>{k},

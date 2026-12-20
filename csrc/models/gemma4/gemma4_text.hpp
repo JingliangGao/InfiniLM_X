@@ -70,9 +70,11 @@ public:
         const infinilm::runtime::Tensor &per_layer_input,
         const Gemma4RotaryCache &rope_cache,
         infinilm::global_state::ForwardContext &forward_context,
+        Gemma4PrefillMasks &masks,
         const std::vector<std::pair<size_t, size_t>> &vision_spans = {},
         double residual_scale = 1.0,
-        const infinilm::layers::RMSNorm *deferred_input_norm = nullptr) const;
+        const infinilm::layers::RMSNorm *deferred_input_norm = nullptr,
+        bool defer_dense_scale = false) const;
 
     double layer_scalar() const { return layer_scalar_val_; }
 

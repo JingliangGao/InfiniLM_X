@@ -1,4 +1,5 @@
 #include "rmsnorm.hpp"
+#include "../../execution/optional_fusion.hpp"
 #include "../../execution/submit.hpp"
 #include "../../weights/weights.hpp"
 #include "checks.hpp"
@@ -61,15 +62,18 @@ void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual, dou
         return;
     }
     const bool fused_device = device_.type() == Device::Type::kCpu
-                              || device_.type() == Device::Type::kNvidia
-                              || device_.type() == Device::Type::kIluvatar
-                              || device_.type() == Device::Type::kMetax
-                              || device_.type() == Device::Type::kMoore
-                              || device_.type() == Device::Type::kCambricon
-                              || device_.type() == Device::Type::kHygon
-                              || device_.type() == Device::Type::kAscend;
-    const bool scaled_device = device_.type() == Device::Type::kCpu
-                               || device_.type() == Device::Type::kNvidia;
+                           || device_.type() == Device::Type::kNvidia
+                           || device_.type() == Device::Type::kIluvatar
+                           || device_.type() == Device::Type::kMetax
+                           || device_.type() == Device::Type::kMoore
+                           || device_.type() == Device::Type::kCambricon
+                           || device_.type() == Device::Type::kHygon
+                           || device_.type() == Device::Type::kAscend;
+#if defined(INFINI_OPS_BASE_FUSED_ADD_RMS_NORM_SCALE_H_)
+    const bool scaled_device = infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedAddRmsNormScale>(device_.type());
+#else
+    constexpr bool scaled_device = false;
+#endif
     const float scale = static_cast<float>(residual_scale);
     if (fused_device && (scale == 1.0f || scaled_device)) {
         const Tensor weight = weight_.tensor();
@@ -82,7 +86,9 @@ void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual, dou
                                                                           runtime.device().type()),
                                                                       x, residual, ops_weight, epsilon);
             INFINILM_TRACE_OP(AddRMSNorm, x);
-        } else {
+        }
+#if defined(INFINI_OPS_BASE_FUSED_ADD_RMS_NORM_SCALE_H_)
+        else {
             infinilm::execution::submit<infini::ops::FusedAddRmsNormScale>(
                 runtime,
                 infinilm::execution::implicit_config<infini::ops::FusedAddRmsNormScale>(
@@ -90,6 +96,7 @@ void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual, dou
                 x, residual, ops_weight, epsilon, scale);
             INFINILM_TRACE_OP(AddRMSNorm, x);
         }
+#endif
     } else {
         const Tensor weight = weight_.tensor();
         const float epsilon = static_cast<float>(eps_);
@@ -119,9 +126,8 @@ void RMSNorm::forward_norm_add(Runtime &runtime, const Tensor &x, Tensor &residu
     if (x->shape() != residual->shape() || x->dtype() != residual->dtype() || x->dtype() != weight->dtype()) {
         throw std::invalid_argument("FusedRmsNormAdd shapes or dtypes differ");
     }
-    const bool fused_device = device_.type() == Device::Type::kCpu
-                              || device_.type() == Device::Type::kNvidia;
-    if (fused_device) {
+#if defined(INFINI_OPS_BASE_FUSED_RMS_NORM_ADD_H_)
+    if (infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedRmsNormAdd>(device_.type())) {
         const float epsilon = static_cast<float>(eps_);
         const std::optional<Tensor> ops_weight{weight};
         infinilm::execution::submit<infini::ops::FusedRmsNormAdd>(
@@ -129,13 +135,14 @@ void RMSNorm::forward_norm_add(Runtime &runtime, const Tensor &x, Tensor &residu
             infinilm::execution::implicit_config<infini::ops::FusedRmsNormAdd>(runtime.device().type()),
             x, residual, ops_weight, epsilon);
         INFINILM_TRACE_OP(AddRMSNorm, residual);
-    } else {
-        auto normalized = forward(runtime, x);
-        infinilm::execution::submit<infini::ops::Add>(
-            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-            normalized, residual, residual);
-        INFINILM_TRACE_OP(Add, residual);
+        return;
     }
+#endif
+    auto normalized = forward(runtime, x);
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+        normalized, residual, residual);
+    INFINILM_TRACE_OP(Add, residual);
 }
 
 std::string RMSNorm::extra_repr() const {

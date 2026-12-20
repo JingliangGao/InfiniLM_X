@@ -44,6 +44,13 @@ private:
     std::decay_t<decltype(infini::ops::RotaryEmbedding::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rope_config_;
 };
 
+// Scoped to one model forward. Layers in each group see identical positions,
+// window size and image spans, including when running a single pipeline stage.
+struct Gemma4PrefillMasks {
+    infinilm::runtime::Tensor full;
+    infinilm::runtime::Tensor sliding;
+};
+
 class Gemma4Attention : public infinilm::weights::ModelWeights {
 public:
     Gemma4Attention(infinilm::runtime::Runtime &runtime,
@@ -65,6 +72,7 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         const Gemma4RotaryCache &rope_cache,
         infinilm::global_state::ForwardContext &forward_context,
+        Gemma4PrefillMasks &masks,
         const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
 
     size_t layer_idx() const { return layer_idx_; }
@@ -104,12 +112,6 @@ private:
     mutable DecodeScratchBuffer attn_weight_buf_;
     mutable DecodeScratchBuffer attn_out_buf_;
     mutable DecodeScratchBuffer o_proj_buf_;
-
-    // Cached causal/sliding prefill mask (reused across prefill steps with the
-    // same shape and layer geometry).
-    mutable infinilm::runtime::Tensor prefill_mask_;
-    mutable size_t prefill_mask_seq_len_{0};
-    mutable size_t prefill_mask_kv_len_{0};
 };
 
 } // namespace infinilm::models::gemma4

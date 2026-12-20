@@ -1,6 +1,7 @@
 #include "gemma4_text.hpp"
 
 #include "../../engine/distributed/communication_group.hpp"
+#include "../../execution/optional_fusion.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "runtime/runtime.hpp"
@@ -13,6 +14,9 @@
 
 namespace infinilm::models::gemma4 {
 namespace {
+
+// Both single-token activation kernels stage a float per input element.
+[[maybe_unused]] constexpr size_t kGemvMaxInputElements = 48 * 1024 / sizeof(float);
 
 std::pair<size_t, size_t> gemma4_pipeline_layer_range(size_t num_layers, size_t pp_size, size_t pp_stage) {
     if (pp_size == 0 || pp_stage >= pp_size) {
@@ -95,18 +99,19 @@ void gpu_gelu_tanh_inplace(infinilm::runtime::Runtime &runtime,
 void gelu_tanh_mul_inplace(infinilm::runtime::Runtime &runtime,
                            infinilm::runtime::Tensor &gate,
                            const infinilm::runtime::Tensor &up) {
+#if defined(INFINI_OPS_BASE_GELU_TANH_MUL_H_)
     const auto dev_type = runtime.device().type();
-    if (dev_type == infinilm::runtime::Device::Type::kCpu
-        || dev_type == infinilm::runtime::Device::Type::kNvidia) {
+    if (infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::GeluTanhMul>(dev_type)) {
         infinilm::execution::submit<infini::ops::GeluTanhMul>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             infini::ops::GeluTanhMul::DefaultConfig(dev_type),
             gate, up, gate);
         INFINILM_TRACE_OP(GeluTanhMul, gate);
-    } else {
-        gpu_gelu_tanh_inplace(runtime, gate);
-        gpu_mul_inplace(runtime, gate, up);
+        return;
     }
+#endif
+    gpu_gelu_tanh_inplace(runtime, gate);
+    gpu_mul_inplace(runtime, gate, up);
 }
 
 // Computes:
@@ -124,8 +129,8 @@ void rmsnorm_add_rmsnorm(infinilm::runtime::Runtime &runtime,
                          double scale,
                          const infinilm::runtime::Tensor &out) {
     const auto dev_type = runtime.device().type();
-    if (dev_type == infinilm::runtime::Device::Type::kCpu
-        || dev_type == infinilm::runtime::Device::Type::kNvidia) {
+#if defined(INFINI_OPS_BASE_FUSED_RMS_NORM_ADD_RMS_NORM_H_)
+    if (infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedRmsNormAddRmsNorm>(dev_type)) {
         infinilm::execution::submit<infini::ops::FusedRmsNormAddRmsNorm>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             infini::ops::FusedRmsNormAddRmsNorm::DefaultConfig(dev_type),
@@ -135,6 +140,7 @@ void rmsnorm_add_rmsnorm(infinilm::runtime::Runtime &runtime,
         INFINILM_TRACE_OP(FusedRmsNormAddRmsNorm, out);
         return;
     }
+#endif
     auto norm1 = infinilm::runtime::Tensor::empty(runtime, input->shape(), input->dtype());
     infinilm::execution::submit<infini::ops::RmsNorm>(
         runtime, infini::ops::RmsNorm::DefaultConfig(dev_type),
@@ -195,15 +201,15 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
                                              const infinilm::runtime::Tensor &hidden_states) const {
     auto x = hidden_states;
     const bool decode_single = (x->ndim() == 3 && x->size(0) == 1 && x->size(1) == 1);
+#if defined(INFINI_OPS_BASE_GEMV_GATE_UP_GELU_TANH_MUL_H_)
     if (decode_single) {
         const auto dev_type = runtime.device().type();
-        const bool gemv_fused_device = dev_type == infinilm::runtime::Device::Type::kCpu
-                                       || dev_type == infinilm::runtime::Device::Type::kNvidia;
+        const bool gemv_fused_device = infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::GemvGateUpGeluTanhMul>(dev_type);
         if (gemv_fused_device && !gate_up_proj_->bias()) {
             auto weight = gate_up_proj_->weight();
             if (weight && weight->ndim() == 2 && weight->stride(1) == 1
                 && weight->size(0) > 0 && weight->size(0) % 2 == 0
-                && weight->size(1) == x->numel()
+                && weight->size(1) == x->numel() && x->numel() <= kGemvMaxInputElements
                 && weight->dtype() == x->dtype()
                 && x->is_contiguous()) {
                 const size_t inter = weight->size(0) / 2;
@@ -223,6 +229,7 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
             }
         }
     }
+#endif
     infinilm::runtime::Tensor gate_up;
     if (decode_single) {
         gate_up = linear_forward_reuse(*gate_up_proj_, runtime, x, gate_up_buf_, true);
@@ -235,22 +242,20 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
         throw std::runtime_error("GeluTanhAndMul input last dim must be even.");
     }
     activation_shape.back() /= 2;
-    const auto dev_type = runtime.device().type();
-    const bool fused_device = dev_type == infinilm::runtime::Device::Type::kCpu
-                              || dev_type == infinilm::runtime::Device::Type::kNvidia;
     infinilm::runtime::Tensor activation;
-    if (decode_single) {
-        activation = activation_buf_.view(runtime, activation_shape, gate_up->dtype());
-    } else {
-        activation = infinilm::runtime::Tensor::empty(runtime, activation_shape, gate_up->dtype());
-    }
-    if (fused_device) {
+#if defined(INFINI_OPS_BASE_GELU_TANH_AND_MUL_H_)
+    const auto dev_type = runtime.device().type();
+    if (infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::GeluTanhAndMul>(dev_type)) {
+        activation = decode_single ? activation_buf_.view(runtime, activation_shape, gate_up->dtype())
+                                   : infinilm::runtime::Tensor::empty(runtime, activation_shape, gate_up->dtype());
         infinilm::execution::submit<infini::ops::GeluTanhAndMul>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             infini::ops::GeluTanhAndMul::DefaultConfig(dev_type),
             gate_up, activation);
         INFINILM_TRACE_OP(GeluTanhAndMul, activation);
-    } else {
+    } else
+#endif
+    {
         const size_t last = gate_up->ndim() - 1;
         const size_t half = activation_shape.back();
         auto gate = gate_up->narrow({{last, 0, half}})->contiguous(runtime);
@@ -371,7 +376,8 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
     auto h = hidden_states;
     infinilm::runtime::Tensor residual;
-    forward_with_residual(position_ids, h, residual, per_layer_input, rope_cache, forward_context, vision_spans);
+    Gemma4PrefillMasks masks;
+    forward_with_residual(position_ids, h, residual, per_layer_input, rope_cache, forward_context, masks, vision_spans);
     if (residual) {
         auto &runtime = forward_context.require_runtime();
         if (ple_dim_ > 0) {
@@ -393,13 +399,15 @@ void Gemma4DecoderLayer::forward_with_residual(
     const infinilm::runtime::Tensor &per_layer_input,
     const Gemma4RotaryCache &rope_cache,
     infinilm::global_state::ForwardContext &forward_context,
+    Gemma4PrefillMasks &masks,
     const std::vector<std::pair<size_t, size_t>> &vision_spans,
     double residual_scale,
-    const infinilm::layers::RMSNorm *deferred_input_norm) const {
+    const infinilm::layers::RMSNorm *deferred_input_norm,
+    bool defer_dense_scale) const {
     auto &runtime = forward_context.require_runtime();
     const bool decode_single = hidden_states->ndim() == 3
-                               && hidden_states->size(0) == 1
-                               && hidden_states->size(1) == 1;
+                            && hidden_states->size(0) == 1
+                            && hidden_states->size(1) == 1;
 
     // 1. Attention block: previous layer's residual add (+ deferred
     // layer_scalar) is fused into this layer's input_layernorm. When the
@@ -413,7 +421,7 @@ void Gemma4DecoderLayer::forward_with_residual(
     } else {
         input_layernorm_->forward_inplace(runtime, hidden_states, residual, residual_scale);
     }
-    auto attn_out = self_attn_->forward(position_ids, hidden_states, rope_cache, forward_context, vision_spans);
+    auto attn_out = self_attn_->forward(position_ids, hidden_states, rope_cache, forward_context, masks, vision_spans);
     infinilm::runtime::Tensor h;
     if (residual) {
         if (decode_single) {
@@ -469,22 +477,21 @@ void Gemma4DecoderLayer::forward_with_residual(
         // the final residual add / layer_scalar multiply are deferred into the
         // next layer's FusedRmsNormAddRmsNorm chain (or the final model norm).
         if (decode_single) {
+#if defined(INFINI_OPS_BASE_GEMV_GELU_TANH_MUL_H_)
             const auto dev_type = runtime.device().type();
-            const bool gemv_fused_device = dev_type == infinilm::runtime::Device::Type::kCpu
-                                           || dev_type == infinilm::runtime::Device::Type::kNvidia;
+            const bool gemv_fused_device = infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::GemvGeluTanhMul>(dev_type);
             auto gate_weight = per_layer_input_gate_->weight();
-            const bool can_fuse_gate =
-                gemv_fused_device && gate_weight && gate_weight->ndim() == 2
-                && gate_weight->stride(1) == 1
-                && gate_weight->size(0) == ple_dim_
-                && gate_weight->size(1) == hidden_size_
-                && gate_weight->dtype() == residual->dtype()
-                && !per_layer_input_gate_->bias()
-                && residual->is_contiguous()
-                && per_layer_input && per_layer_input->is_contiguous()
-                && per_layer_input->numel() == ple_dim_
-                && per_layer_input->dtype() == residual->dtype()
-                && residual->numel() == hidden_size_;
+            const bool can_fuse_gate = gemv_fused_device && gate_weight && gate_weight->ndim() == 2
+                                    && gate_weight->stride(1) == 1
+                                    && gate_weight->size(0) == ple_dim_
+                                    && gate_weight->size(1) == hidden_size_ && hidden_size_ <= kGemvMaxInputElements
+                                    && gate_weight->dtype() == residual->dtype()
+                                    && !per_layer_input_gate_->bias()
+                                    && residual->is_contiguous()
+                                    && per_layer_input && per_layer_input->is_contiguous()
+                                    && per_layer_input->numel() == ple_dim_
+                                    && per_layer_input->dtype() == residual->dtype()
+                                    && residual->numel() == hidden_size_;
             if (can_fuse_gate) {
                 auto gate = ple_gate_buf_.view(runtime, per_layer_input->shape(), residual->dtype());
                 auto x_flat = residual->view({hidden_size_});
@@ -496,11 +503,12 @@ void Gemma4DecoderLayer::forward_with_residual(
                     x_flat, gate_weight, up_flat, gate_flat);
                 INFINILM_TRACE_OP(GemvGeluTanhMul, gate);
                 hidden_states = linear_forward_reuse(*per_layer_projection_, runtime, gate, ple_proj_buf_, true);
-            } else {
-                auto gate = linear_forward_reuse(*per_layer_input_gate_, runtime, residual, ple_gate_buf_, true);
-                gelu_tanh_mul_inplace(runtime, gate, per_layer_input);
-                hidden_states = linear_forward_reuse(*per_layer_projection_, runtime, gate, ple_proj_buf_, true);
+                return;
             }
+#endif
+            auto gate = linear_forward_reuse(*per_layer_input_gate_, runtime, residual, ple_gate_buf_, true);
+            gelu_tanh_mul_inplace(runtime, gate, per_layer_input);
+            hidden_states = linear_forward_reuse(*per_layer_projection_, runtime, gate, ple_proj_buf_, true);
         } else {
             auto gate = per_layer_input_gate_->forward(runtime, residual);
             gelu_tanh_mul_inplace(runtime, gate, per_layer_input);
@@ -509,9 +517,9 @@ void Gemma4DecoderLayer::forward_with_residual(
         return;
     }
 
-    // No PLE: defer post_feedforward_layernorm output addition to the next
-    // layer's FusedAddRmsNorm when layer_scalar is a unit scalar.
-    if (has_unit_scalar) {
+    // Only defer a non-unit scale if the caller carries it to the next
+    // normalization. Pipeline boundaries send just the two tensors.
+    if (has_unit_scalar || defer_dense_scale) {
         if (decode_single) {
             auto buf = post_attn_norm_buf_.view(runtime, h->shape(), h->dtype());
             h = post_feedforward_layernorm_->forward_into(runtime, h, buf);
@@ -548,8 +556,7 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
     tp_rank_ = static_cast<size_t>(rank_info.tp_rank);
     world_comm_ = rank_info.world_comm;
     device_ = runtime.device();
-    if (pp_size_ > 1 && (tp_size_ != 1 || cfg_.hidden_size_per_layer_input > 0
-                         || cfg_.num_kv_shared_layers > 0 || cfg_.enable_moe_block)) {
+    if (pp_size_ > 1 && (tp_size_ != 1 || cfg_.hidden_size_per_layer_input > 0 || cfg_.num_kv_shared_layers > 0 || cfg_.enable_moe_block)) {
         throw std::invalid_argument(
             "Gemma4 pipeline parallel requires tp_size == 1, no PLE, no KV sharing and no MoE block");
     }
@@ -763,8 +770,16 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_from_embeds(
     if (single_token_ple) {
         ple_layers = per_layer_inputs->view({cfg_.num_hidden_layers, 1, cfg_.hidden_size_per_layer_input});
     }
+    Gemma4PrefillMasks masks;
     double pending_scale = 1.0;
     const bool can_defer_ple_norm = cfg_.hidden_size_per_layer_input > 0 && !cfg_.enable_moe_block;
+#if defined(INFINI_OPS_BASE_FUSED_ADD_RMS_NORM_SCALE_H_)
+    const bool defer_dense_scale = cfg_.hidden_size_per_layer_input == 0
+                                && !cfg_.enable_moe_block && pp_size_ == 1
+                                && infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedAddRmsNormScale>(runtime.device().type());
+#else
+    constexpr bool defer_dense_scale = false;
+#endif
     for (size_t i = 0; i < cfg_.num_hidden_layers; ++i) {
         infinilm::runtime::Tensor ple_i;
         if (cfg_.hidden_size_per_layer_input > 0) {
@@ -778,9 +793,9 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_from_embeds(
             deferred_input_norm = layers_[i - 1]->post_per_layer_input_norm().get();
         }
         layers_[i]->forward_with_residual(pos_2d, hidden_states, residual, ple_i, rope,
-                                          forward_context, vision_spans, pending_scale,
-                                          deferred_input_norm);
-        pending_scale = (cfg_.hidden_size_per_layer_input > 0 && ple_i) ? layers_[i]->layer_scalar() : 1.0;
+                                          forward_context, masks, vision_spans, pending_scale,
+                                          deferred_input_norm, defer_dense_scale);
+        pending_scale = (can_defer_ple_norm || defer_dense_scale) ? layers_[i]->layer_scalar() : 1.0;
     }
     if (can_defer_ple_norm && !layers_.empty()) {
         auto last_norm = layers_.back()->post_per_layer_input_norm();
@@ -807,8 +822,7 @@ void Gemma4TextModel::send_pipeline_state(infinilm::runtime::Runtime &runtime,
     auto hidden = hidden_states->is_contiguous()
                     ? hidden_states
                     : hidden_states->contiguous(runtime);
-    pack->narrow({{0, 0, tokens}})->copy_from(
-        runtime, hidden->view({tokens, cfg_.hidden_size}));
+    pack->narrow({{0, 0, tokens}})->copy_from(runtime, hidden->view({tokens, cfg_.hidden_size}));
     auto res_dst = pack->narrow({{0, tokens, tokens}});
     if (residual) {
         auto res = residual->is_contiguous() ? residual : residual->contiguous(runtime);
@@ -857,12 +871,13 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_pipeline(
         throw std::runtime_error("Gemma4TextModel: Unexpected position_ids shape");
     }
 
+    Gemma4PrefillMasks masks;
     for (size_t local = 0; local < layers_.size(); ++local) {
         const size_t global = local_layer_begin_ + local;
         const auto &rope = cfg_.is_sliding(global) ? *rope_sliding_ : *rope_full_;
         layers_[local]->forward_with_residual(
             pos_2d, hidden_states, residual, infinilm::runtime::Tensor{},
-            rope, forward_context, {}, 1.0, nullptr);
+            rope, forward_context, masks, {}, 1.0, nullptr);
     }
     if (!is_last_pp_stage()) {
         send_pipeline_state(runtime, hidden_states, residual);
@@ -908,8 +923,8 @@ infinilm::runtime::Tensor Gemma4TextModel::forward(
     }
 
     const bool decode_single = input_ids->ndim() == 2
-                               && input_ids->size(0) == 1
-                               && input_ids->size(1) == 1;
+                            && input_ids->size(0) == 1
+                            && input_ids->size(1) == 1;
     infinilm::runtime::Tensor inputs_embeds;
     if (decode_single) {
         auto shape = input_ids->shape();
