@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 
 import numpy as np
-
 from runners import NativeRunner
 from workloads import Case, Workloads
 
