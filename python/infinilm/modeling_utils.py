@@ -306,6 +306,14 @@ def load_model_state_dict_by_file(
     remapper = _WEIGHT_REMAPPER.get(model_type)
     is_qwen35 = remapper in (_remap_qwen3_5, _remap_qwen3_5_moe)
     is_gemma4 = remapper is _remap_gemma4
+    remap_options = {}
+    if (
+        is_gemma4
+        and dist_config is not None
+        and getattr(dist_config, "moe_ep_backend", "disabled") == "disabled"
+    ):
+        # Only tensor parallelism splits the inner width of each expert.
+        remap_options["tp_size"] = len(getattr(dist_config, "tp_device_ids", ())) or 1
     is_baichuan2 = remapper is _remap_baichuan and _is_baichuan2(model.hf_config)
     tie_embedding_key = (
         "backbone.embeddings.weight"
@@ -493,7 +501,10 @@ def load_model_state_dict_by_file(
                         _remap_gemma4,
                     ):
                         params = remapper(
-                            params, config=model.hf_config, defer_tie=True
+                            params,
+                            config=model.hf_config,
+                            defer_tie=True,
+                            **remap_options,
                         )
                     else:
                         params = remapper(params, config=model.hf_config)
@@ -506,7 +517,9 @@ def load_model_state_dict_by_file(
             params = _load_pytorch_bin(os.path.join(model_path, "pytorch_model.bin"))
             if remapper is not None:
                 if is_qwen35 or is_gemma4:
-                    params = remapper(params, config=model.hf_config, defer_tie=True)
+                    params = remapper(
+                        params, config=model.hf_config, defer_tie=True, **remap_options
+                    )
                 else:
                     params = remapper(params, config=model.hf_config)
             try:
@@ -1344,7 +1357,7 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
-def _remap_gemma4(state_dict, config=None, *, defer_tie=False):
+def _remap_gemma4(state_dict, config=None, *, defer_tie=False, tp_size=1):
     """Filter unused KV-shared / Stage-2 audio weights and normalize 0-D scalars for Gemma 4."""
     cfg = config or {}
     text_cfg = cfg.get("text_config", cfg)
@@ -1368,6 +1381,14 @@ def _remap_gemma4(state_dict, config=None, *, defer_tie=False):
     for key, tensor in state_dict.items():
         if key.startswith(mm_drop_prefixes) or key.startswith(shared_drop_prefixes):
             continue
+        if tp_size > 1 and key.endswith(".experts.gate_up_proj"):
+            # Axis 2 selects matching gate and up columns without copying.
+            if len(tensor.shape) != 3 or tensor.shape[1] % (2 * tp_size):
+                raise ValueError(
+                    f"Invalid packed Gemma4 expert shape for TP={tp_size}: {key}"
+                )
+            experts, packed, hidden = tensor.shape
+            tensor = tensor.view((experts, 2, packed // 2, hidden))
         if hasattr(tensor, "shape") and len(tensor.shape) == 0:
             tensor = (
                 tensor.view((1,))
