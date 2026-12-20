@@ -1,4 +1,5 @@
 #include "gemma4_vision.hpp"
+#include "gemma4_precision.hpp"
 
 #include "../../utils.hpp"
 #include "../models_registry.hpp"
@@ -11,6 +12,10 @@
 #include <optional>
 #include <stdexcept>
 #include <vector>
+
+#include <cstdlib>
+#include <cstring>
+#include <tuple>
 
 namespace infinilm::models::gemma4 {
 namespace {
@@ -114,6 +119,16 @@ infinilm::runtime::Tensor gpu_gemm(infinilm::runtime::Runtime &runtime,
 }
 
 // Device comparisons preserve BF16 bounds even when the input dwarfs the bound.
+infinilm::runtime::Tensor cast_if_needed(infinilm::runtime::Runtime &runtime,
+                                         const infinilm::runtime::Tensor &input, infinilm::runtime::DataType dtype) {
+    if (input->dtype() == dtype) {
+        return input;
+    }
+    auto out = infinilm::runtime::Tensor::empty(runtime, input->shape(), dtype);
+    submit_required<infini::ops::Cast>(runtime, "Cast", input, out);
+    return out;
+}
+
 infinilm::runtime::Tensor gpu_clip(infinilm::runtime::Runtime &runtime,
                                    const infinilm::runtime::Tensor &x,
                                    const infinilm::runtime::Tensor &lo,
@@ -251,14 +266,11 @@ void Gemma4VisionRotaryCache::apply_2d_inplace(infinilm::runtime::Runtime &runti
     const auto device = runtime.device().type();
     auto config = infini::ops::RotaryEmbedding::DefaultConfig(device);
 #if defined(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX)
-    if (device == infinilm::runtime::Device::Type::kNvidia
+    using Type = infinilm::runtime::Device::Type;
+    if ((device == Type::kNvidia || device == Type::kMetax || device == Type::kMars)
         && q->dtype() != infinilm::runtime::DataType::kFloat32) {
-        static const bool available = [] {
-            const auto indices = infini::ops::RotaryEmbedding::active_implementation_indices(
-                infinilm::runtime::Device::Type::kNvidia);
-            return std::find(indices.begin(), indices.end(), INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX) != indices.end();
-        }();
-        if (available) {
+        const auto indices = infini::ops::RotaryEmbedding::active_implementation_indices(device);
+        if (std::find(indices.begin(), indices.end(), INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX) != indices.end()) {
             config.set_implementation_index(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX);
         }
     }
@@ -332,18 +344,28 @@ Gemma4VisionAttention::Gemma4VisionAttention(infinilm::runtime::Runtime &runtime
       num_kv_heads_(cfg.num_key_value_heads),
       rms_norm_eps_(cfg.rms_norm_eps) {
     const auto dt = cfg.dtype;
-    q_proj_ = this->bind_child(
-        "q_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, hidden_size_, num_heads_ * head_dim_, cfg.use_clipped_linears, dt));
-    k_proj_ = this->bind_child(
-        "k_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, hidden_size_, num_kv_heads_ * head_dim_, cfg.use_clipped_linears, dt));
-    v_proj_ = this->bind_child(
-        "v_proj",
-        std::make_shared<Gemma4ClippableLinear>(
-            runtime, hidden_size_, num_kv_heads_ * head_dim_, cfg.use_clipped_linears, dt));
+    const char *pack = std::getenv("INFINILM_GEMMA4_VISION_QKV");
+    const bool packed = pack && std::strcmp(pack, "1") == 0;
+    if (cfg.use_clipped_linears || !packed) {
+        // The three learned input ranges can differ, even for a shared input.
+        auto projection = [&](const char *name, size_t heads) {
+            return this->bind_child(name, std::make_shared<Gemma4ClippableLinear>(
+                                              runtime, hidden_size_, heads * head_dim_, cfg.use_clipped_linears, dt));
+        };
+        q_proj_ = projection("q_proj", num_heads_);
+        k_proj_ = projection("k_proj", num_kv_heads_);
+        v_proj_ = projection("v_proj", num_kv_heads_);
+    } else {
+        // The vision tower is replicated. Keep the original checkpoint keys,
+        // binding each weight to a slice of one packed projection.
+        qkv_proj_ = std::make_shared<infinilm::layers::linear::QKVParallelLinear>(
+            runtime, hidden_size_, head_dim_, num_heads_, num_kv_heads_,
+            "q_proj.linear", "k_proj.linear", "v_proj.linear",
+            [this](const std::string &name, infinilm::weights::Weight w) {
+                this->bind_weight(name, std::move(w));
+            },
+            nullptr, false, dt, infinilm::engine::distributed::RankInfo(runtime.device()));
+    }
     o_proj_ = this->bind_child(
         "o_proj",
         std::make_shared<Gemma4ClippableLinear>(
@@ -363,34 +385,45 @@ infinilm::runtime::Tensor Gemma4VisionAttention::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const Gemma4VisionRotaryCache &rope_cache,
     const infinilm::runtime::Tensor &pos_x,
-    const infinilm::runtime::Tensor &pos_y) const {
+    const infinilm::runtime::Tensor &pos_y, size_t image_count) const {
     const size_t n = hidden_states->size(0);
-    auto q = q_norm_->forward(runtime, q_proj_->forward(runtime, hidden_states)->view({n, num_heads_, head_dim_}));
-    auto k = k_norm_->forward(runtime, k_proj_->forward(runtime, hidden_states)->view({n, num_kv_heads_, head_dim_}));
+    if (!image_count || image_count > 2 || n % image_count
+        || (image_count == 2 && num_heads_ != num_kv_heads_)) {
+        throw std::invalid_argument("Paired Gemma 4 images need equal token counts and ungrouped vision heads.");
+    }
+    infinilm::runtime::Tensor q_raw, k_raw, v_raw;
+    if (qkv_proj_) {
+        auto packed_input = hidden_states->view({1, n, hidden_size_});
+        std::tie(q_raw, k_raw, v_raw) = qkv_proj_->forward_split(runtime, packed_input);
+    } else {
+        q_raw = q_proj_->forward(runtime, hidden_states);
+        k_raw = k_proj_->forward(runtime, hidden_states);
+        v_raw = v_proj_->forward(runtime, hidden_states);
+    }
+    auto q = q_norm_->forward(runtime, q_raw->view({n, num_heads_, head_dim_}));
+    auto k = k_norm_->forward(runtime, k_raw->view({n, num_kv_heads_, head_dim_}));
     rope_cache.apply_2d_inplace(runtime, q, k, pos_x, pos_y);
 
-    auto v = gpu_rmsnorm_unscaled(
-        runtime, v_proj_->forward(runtime, hidden_states)->view({n, num_kv_heads_, head_dim_}),
-        v_norm_ones_, rms_norm_eps_);
+    auto v = gpu_rmsnorm_unscaled(runtime, v_raw->view({n, num_kv_heads_, head_dim_}), v_norm_ones_, rms_norm_eps_);
 
+    // Each head and image form a separate GEMM batch. Softmax never spans images.
+    const size_t patches = n / image_count;
+    const size_t batches = num_kv_heads_ * image_count;
     const size_t ngroup = num_heads_ / num_kv_heads_;
     auto Q = q->view({n, num_kv_heads_, ngroup, head_dim_})
                  ->permute({1, 2, 0, 3})
                  ->contiguous(runtime)
-                 ->view({num_kv_heads_, ngroup * n, head_dim_});
-    auto K_T = k->permute({1, 0, 2})->contiguous(runtime)->permute({0, 2, 1});
-    auto V = v->permute({1, 0, 2})->contiguous(runtime);
+                 ->view({batches, ngroup * patches, head_dim_});
+    auto K_T = k->permute({1, 0, 2})->contiguous(runtime)->view({batches, patches, head_dim_})->permute({0, 2, 1});
+    auto V = v->permute({1, 0, 2})->contiguous(runtime)->view({batches, patches, head_dim_});
 
     // Bidirectional attention with scaling = 1.0 (because Q and K are RMSNorm'd).
-    auto attn_weights = gpu_gemm(runtime, Q, K_T, {num_kv_heads_, ngroup * n, n});
-    auto attn_probs = attn_weights->view({num_heads_ * n, n});
-    infinilm::execution::submit<infini::ops::Softmax>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Softmax::DefaultConfig(runtime.device().type()),
-        attn_probs, int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_probs);
+    auto attn_weights = gpu_gemm(runtime, Q, K_T, {batches, ngroup * patches, patches});
+    auto attn_probs = attn_weights->view({num_heads_ * n, patches});
+    attention_softmax(runtime, attn_probs, infini::ops::Softmax::DefaultConfig(runtime.device().type()));
     INFINILM_TRACE_OP(CausalSoftmax, attn_probs);
 
-    auto attn_out = gpu_gemm(runtime, attn_weights, V, {num_kv_heads_, ngroup * n, head_dim_});
+    auto attn_out = gpu_gemm(runtime, attn_weights, V, {batches, ngroup * patches, head_dim_});
     auto out_flat = attn_out->view({num_heads_, n, head_dim_})
                         ->permute({1, 0, 2})
                         ->contiguous(runtime)
@@ -443,14 +476,28 @@ infinilm::runtime::Tensor Gemma4VisionEncoderLayer::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const Gemma4VisionRotaryCache &rope_cache,
     const infinilm::runtime::Tensor &pos_x,
-    const infinilm::runtime::Tensor &pos_y) const {
+    const infinilm::runtime::Tensor &pos_y, size_t image_count) const {
     auto h = input_layernorm_->forward(runtime, hidden_states);
-    h = self_attn_->forward(runtime, h, rope_cache, pos_x, pos_y);
+    h = self_attn_->forward(runtime, h, rope_cache, pos_x, pos_y, image_count);
     h = post_attention_layernorm_->forward(runtime, h);
     auto hidden = gpu_add(runtime, hidden_states, h);
 
     auto f = pre_feedforward_layernorm_->forward(runtime, hidden);
-    f = mlp_->forward(runtime, f);
+    // HPCC changes its BF16 GEMM reduction order when the FFN row count
+    // doubles. Keep each projection at its original per-image shape while
+    // attention, residuals and layer norms still share the paired batch.
+    if (image_count == 2 && runtime.device().type() == infinilm::runtime::Device::Type::kMars) {
+        const size_t rows = f->size(0) / 2;
+        for (size_t i = 0; i < image_count; ++i) {
+            auto slice = f->narrow({{0, i * rows, rows}});
+            auto projected = mlp_->forward(runtime, slice);
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                projected, false, slice);
+        }
+    } else {
+        f = mlp_->forward(runtime, f);
+    }
     f = post_feedforward_layernorm_->forward(runtime, f);
     return gpu_add(runtime, hidden, f);
 }
@@ -471,10 +518,10 @@ infinilm::runtime::Tensor Gemma4VisionEncoder::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &inputs_embeds,
     const infinilm::runtime::Tensor &pos_x,
-    const infinilm::runtime::Tensor &pos_y) const {
+    const infinilm::runtime::Tensor &pos_y, size_t image_count) const {
     auto h = inputs_embeds;
     for (const auto &layer : layers_) {
-        h = layer->forward(runtime, h, *rotary_emb_, pos_x, pos_y);
+        h = layer->forward(runtime, h, *rotary_emb_, pos_x, pos_y, image_count);
     }
     return h;
 }
@@ -486,7 +533,9 @@ Gemma4VisionModel::Gemma4VisionModel(infinilm::runtime::Runtime &runtime,
     encoder_ = this->bind_child("encoder", std::make_shared<Gemma4VisionEncoder>(runtime, cfg_));
 
     const size_t k2 = cfg_.pooling_kernel_size * cfg_.pooling_kernel_size;
-    pool_weights_ = gpu_fill_shape(runtime, {k2, 1}, 1.0 / static_cast<double>(k2), cfg_.dtype);
+    using DType = infinilm::runtime::DataType;
+    const bool high_precision = cfg_.dtype == DType::kBFloat16 && fp32_reductions_enabled();
+    pool_weights_ = gpu_fill_shape(runtime, {k2, 1}, 1.0 / static_cast<double>(k2), high_precision ? DType::kFloat32 : cfg_.dtype);
 
     if (cfg_.standardize) {
         std_bias_ = infinilm::weights::Weight(runtime, {cfg_.hidden_size}, cfg_.dtype);
@@ -507,43 +556,52 @@ infinilm::runtime::Tensor Gemma4VisionModel::forward(
     const infinilm::runtime::Tensor &pixel_values,
     const infinilm::runtime::Tensor &image_position_ids,
     size_t patch_h,
-    size_t patch_w) const {
+    size_t patch_w, size_t image_count) const {
     const size_t k = cfg_.pooling_kernel_size;
-    if (patch_h == 0 || patch_w == 0 || patch_h % k != 0 || patch_w % k != 0) {
+    if (image_count == 0 || image_count > 2 || !k || patch_h == 0 || patch_w == 0 || patch_h % k != 0 || patch_w % k != 0) {
         throw std::invalid_argument("Gemma4VisionModel requires patch_h and patch_w divisible by pooling_kernel_size");
     }
     if (patch_h > 1024 || patch_w > 1024) {
         throw std::invalid_argument("Gemma4VisionModel patch dimensions exceed max rotary cache (1024)");
     }
-    const size_t n_patches = patch_h * patch_w;
-    ASSERT_EQ(pixel_values->size(0), n_patches);
-    ASSERT_EQ(image_position_ids->size(0), n_patches);
-    ASSERT_EQ(image_position_ids->size(1), 2);
+    const size_t n_patches = image_count * patch_h * patch_w;
+    if (pixel_values->ndim() != 2 || pixel_values->size(0) != n_patches
+        || pixel_values->size(1) != 3 * cfg_.patch_size * cfg_.patch_size
+        || image_position_ids->ndim() != 2 || image_position_ids->size(0) != n_patches
+        || image_position_ids->size(1) != 2) {
+        throw std::invalid_argument("Gemma 4 pixel and position rows must match the patch grid.");
+    }
 
     auto pos_x = image_position_ids->narrow({{1, 0, 1}})->squeeze(1)->contiguous(runtime);
     auto pos_y = image_position_ids->narrow({{1, 1, 1}})->squeeze(1)->contiguous(runtime);
 
     auto h = patch_embedder_->forward(runtime, pixel_values, pos_x, pos_y);
-    h = encoder_->forward(runtime, h, pos_x, pos_y);
+    h = encoder_->forward(runtime, h, pos_x, pos_y, image_count);
 
     if (k > 1) {
-        const size_t h_out = patch_h / k;
+        const size_t h_out = image_count * (patch_h / k);
         const size_t w_out = patch_w / k;
         const size_t n_soft = h_out * w_out;
         auto grouped = h->view({h_out, k, w_out, k, cfg_.hidden_size})
                            ->permute({0, 2, 4, 1, 3})
                            ->contiguous(runtime)
                            ->view({n_soft * cfg_.hidden_size, k * k});
+        grouped = cast_if_needed(runtime, grouped, pool_weights_->dtype());
         h = gpu_gemm(runtime, grouped, pool_weights_, {n_soft * cfg_.hidden_size, 1})
                 ->view({n_soft, cfg_.hidden_size});
+        h = cast_if_needed(runtime, h, cfg_.dtype);
     }
 
+    // HF rounds each pooled patch before rescaling and standardization.
+    h = cast_if_needed(runtime, h, pool_weights_->dtype());
     h = gpu_mul_scalar(runtime, h, root_hidden_size_);
     if (cfg_.standardize) {
-        auto shifted = gpu_add(runtime, h, neg_std_bias_->view({1, cfg_.hidden_size}));
-        h = gpu_mul(runtime, shifted, std_scale_.tensor()->view({1, cfg_.hidden_size}));
+        const auto bias = cast_if_needed(runtime, neg_std_bias_, h->dtype());
+        const auto scale = cast_if_needed(runtime, std_scale_.tensor(), h->dtype());
+        auto shifted = gpu_add(runtime, h, bias->view({1, cfg_.hidden_size}));
+        h = gpu_mul(runtime, shifted, scale->view({1, cfg_.hidden_size}));
     }
-    return h;
+    return cast_if_needed(runtime, h, cfg_.dtype);
 }
 
 } // namespace infinilm::models::gemma4

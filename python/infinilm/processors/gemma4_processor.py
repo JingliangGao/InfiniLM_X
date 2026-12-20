@@ -54,6 +54,19 @@ class Gemma4Processor(BasicLLMProcessor):
             self.tokenizer = AutoTokenizer.from_pretrained(
                 model_dir_path, trust_remote_code=True
             )
+        if getattr(self.processor, "image_processor", None) is not None:
+            # Select PIL only for images. Applying the backend option to the
+            # whole processor can break its other modalities.
+            from transformers.models.gemma4.image_processing_pil_gemma4 import (
+                Gemma4ImageProcessorPil,
+            )
+
+            if not isinstance(self.processor.image_processor, Gemma4ImageProcessorPil):
+                self.processor.image_processor = (
+                    Gemma4ImageProcessorPil.from_pretrained(
+                        model_dir_path, local_files_only=True
+                    )
+                )
         tok_img_id = getattr(self.tokenizer, "image_token_id", None)
         if tok_img_id is not None:
             self.image_token_id = int(tok_img_id)
