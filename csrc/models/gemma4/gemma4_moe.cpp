@@ -247,9 +247,6 @@ Gemma4TextRouter::Gemma4TextRouter(infinilm::runtime::Runtime &runtime,
 }
 
 void Gemma4TextRouter::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool) {
-    if (scale_.tensor()) {
-        scaled_scale_ = gpu_mul_scalar(runtime, scale_.tensor(), scalar_root_size_);
-    }
     if (per_expert_scale_.tensor()) {
         if (uses_device_experts(runtime.device().type())) {
             auto weights = per_expert_scale_.tensor();
@@ -268,31 +265,61 @@ void Gemma4TextRouter::process_weights_after_loading(infinilm::runtime::Runtime 
 }
 
 Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime,
-                                             const infinilm::runtime::Tensor &hidden_states_2d) const {
+                                             const infinilm::runtime::Tensor &hidden_states_2d,
+                                             const infinilm::runtime::Tensor &expert_weight,
+                                             infinilm::runtime::Tensor &expert_input) const {
     ASSERT(hidden_states_2d->ndim() == 2);
     const size_t ntokens = hidden_states_2d->size(0);
     if (ntokens == 0) {
         return {};
     }
 
-    auto h = gpu_rmsnorm_unscaled(runtime, hidden_states_2d, norm_ones_, rms_norm_eps_);
+    using Tensor = infinilm::runtime::Tensor;
+    using DType = infinilm::runtime::DataType;
     const auto device = runtime.device().type();
-    // HF rounds norm(x) * scale before applying the scalar. Combining the two
-    // factors changes expert selection for half precision and non-unit scales.
-    if (scaled_scale_ && device != infinilm::runtime::Device::Type::kNvidia
-        && device != infinilm::runtime::Device::Type::kCpu) {
-        gpu_mul_inplace(runtime, h, scaled_scale_->view({1, hidden_size_}));
-    } else {
+    Tensor h;
+    expert_input = {};
+#if defined(INFINI_OPS_BASE_FUSED_ROUTER_EXPERT_NORM_H_)
+    if (device_decode_fusions(device, ntokens) && expert_weight && scale_.tensor()
+        && !infini::ops::FusedRouterExpertNorm::active_implementation_indices(device).empty()) {
+        h = Tensor::empty(runtime, hidden_states_2d->shape(), dtype_);
+        expert_input = Tensor::empty(runtime, hidden_states_2d->shape(), dtype_);
+        submit_required<infini::ops::FusedRouterExpertNorm>(
+            runtime, "FusedRouterExpertNorm", hidden_states_2d, scale_.tensor(), expert_weight,
+            static_cast<float>(rms_norm_eps_), static_cast<float>(scalar_root_size_), h, expert_input);
+        INFINILM_TRACE_OP(FusedRouterExpertNorm, h);
+    }
+#else
+    (void)expert_weight;
+#endif
+    if (!h) {
+        h = gpu_rmsnorm_unscaled(runtime, hidden_states_2d, norm_ones_, rms_norm_eps_);
         if (scale_.tensor()) {
             gpu_mul_inplace(runtime, h, scale_.tensor()->view({1, hidden_size_}));
         }
-        h = gpu_mul_scalar(runtime, h, scalar_root_size_);
+        // Match HF's two rounding boundaries. Pre-scaling the learned weight
+        // changes top-k choices. Some device Mul implementations narrow alpha.
+        if (uses_device_experts(device)) {
+            auto fp32 = Tensor::empty(runtime, h->shape(), DType::kFloat32);
+            submit_required<infini::ops::Cast>(runtime, "Cast", h, fp32);
+            submit_required<infini::ops::Mul>(runtime, "Mul", fp32, scalar_root_size_, fp32);
+            submit_required<infini::ops::Cast>(runtime, "Cast", fp32, h);
+        } else {
+            h = gpu_mul_scalar(runtime, h, scalar_root_size_);
+        }
     }
     auto logits = proj_->forward(runtime, h);
 
-    auto scores = infinilm::runtime::Tensor::empty(runtime, {ntokens, top_k_experts_}, infinilm::runtime::DataType::kFloat32);
-    auto indices = infinilm::runtime::Tensor::empty(runtime, {ntokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
-    auto scratch = infinilm::runtime::Tensor::empty(runtime, {ntokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+    // Two dense halves let each operator write its own rows. Keep the two
+    // owning buffers alive through the last use of the returned views.
+    const bool pack = uses_device_experts(device) && top_k_experts_ == 8 && num_experts_ == 128 && per_expert_scale_f32_;
+    const auto rows = pack ? 2 * ntokens : ntokens;
+    auto fbuf = Tensor::empty(runtime, {rows, top_k_experts_}, DType::kFloat32);
+    auto ibuf = Tensor::empty(runtime, {rows, top_k_experts_}, DType::kInt32);
+    auto scores = pack ? fbuf->narrow({{0, 0, ntokens}}) : fbuf;
+    auto indices = pack ? ibuf->narrow({{0, 0, ntokens}}) : ibuf;
+    auto scratch = pack ? ibuf->narrow({{0, ntokens, ntokens}})
+                        : Tensor::empty(runtime, {ntokens, top_k_experts_}, DType::kInt32);
 
     infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
     topk_config.set_implementation_index(
@@ -306,8 +333,8 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
 
     const size_t nk = ntokens * top_k_experts_;
     if (per_expert_scale_f32_) {
-        auto gathered_scale = infinilm::runtime::Tensor::empty(
-            runtime, {nk, 1}, infinilm::runtime::DataType::kFloat32);
+        auto gathered_scale = pack ? fbuf->narrow({{0, ntokens, ntokens}})->view({nk, 1})
+                                   : Tensor::empty(runtime, {nk, 1}, DType::kFloat32);
         infinilm::execution::submit<infini::ops::Embedding>(
             runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
             indices->view({nk}), per_expert_scale_f32_, gathered_scale);
@@ -345,21 +372,30 @@ Gemma4TextExperts::Gemma4TextExperts(infinilm::runtime::Runtime &runtime,
       moe_intermediate_size_(cfg.moe_intermediate_size),
       top_k_experts_(cfg.top_k_experts),
       dtype_(cfg.dtype),
-      tp_comm_(expert_map ? rank.comm : nullptr),
+      tp_comm_(rank.tp_size > 1 ? rank.comm : nullptr),
       expert_map_(expert_map) {
+    const bool split_width = tp_comm_ && !expert_map_;
     const bool invalid_shard = rank.tp_size > 1
-                            && (!tp_comm_ || !expert_map_ || !uses_device_experts(runtime.device().type())
-                                || expert_map_->numel() != num_experts_ || num_experts_ % rank.tp_size != 0);
+                            && (!tp_comm_ || !uses_device_experts(runtime.device().type())
+                                || (expert_map_ && (expert_map_->numel() != num_experts_ || num_experts_ % rank.tp_size != 0))
+                                || (split_width && (moe_intermediate_size_ == 0 || moe_intermediate_size_ % rank.tp_size != 0)));
     if (rank.tp_size < 1 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size
         || (rank.tp_size == 1 && expert_map_) || invalid_shard) {
         throw std::invalid_argument("Gemma4 expert placement does not match the local rank.");
     }
-    // Axis zero selects whole experts. Packed gate/up rows remain together
-    // and the original checkpoint shapes need no Python-side transformation.
-    gate_up_proj_ = infinilm::weights::Weight(
-        runtime, {num_experts_, 2 * moe_intermediate_size_, hidden_size_}, dtype_, 0, rank.tp_rank, rank.tp_size);
+    const size_t width = moe_intermediate_size_;
+    if (split_width) {
+        // TP takes the same inner range of gate, up and down on every expert.
+        gate_up_proj_ = infinilm::weights::Weight(
+            runtime, {num_experts_, 2, width, hidden_size_}, dtype_, 2, rank.tp_rank, rank.tp_size);
+        moe_intermediate_size_ /= rank.tp_size;
+    } else {
+        // EP keeps the checkpoint layout and assigns whole experts along axis 0.
+        gate_up_proj_ = infinilm::weights::Weight(
+            runtime, {num_experts_, 2 * width, hidden_size_}, dtype_, 0, rank.tp_rank, rank.tp_size);
+    }
     down_proj_ = infinilm::weights::Weight(
-        runtime, {num_experts_, hidden_size_, moe_intermediate_size_}, dtype_, 0, rank.tp_rank, rank.tp_size);
+        runtime, {num_experts_, hidden_size_, width}, dtype_, split_width ? 2 : 0, rank.tp_rank, rank.tp_size);
     this->bind_weight("gate_up_proj", gate_up_proj_);
     this->bind_weight("down_proj", down_proj_);
 
@@ -371,10 +407,19 @@ Gemma4TextExperts::Gemma4TextExperts(infinilm::runtime::Runtime &runtime,
     gemm_config_.set_implementation_index(selected_gemm.implementation_index());
 }
 
+bool Gemma4TextExperts::can_pair_decode(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input) const {
+    return tp_comm_ && input && input->numel() == hidden_size_ && input->dtype() == infinilm::runtime::DataType::kBFloat16
+        && !runtime.isGraphRecording() && device_decode_fusions(runtime.device().type(), 1);
+}
+
 infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime &runtime,
                                                      const infinilm::runtime::Tensor &hidden_states_2d,
-                                                     const Gemma4RouterOutput &routing) const {
+                                                     const Gemma4RouterOutput &routing,
+                                                     infinilm::runtime::Tensor *shared_partial) const {
     const size_t n = routing.num_tokens;
+    if (shared_partial && (n != 1 || !can_pair_decode(runtime, *shared_partial) || !(*shared_partial)->is_contiguous() || (*shared_partial)->device() != runtime.device())) {
+        throw std::invalid_argument("Gemma4 paired reduction requires a local single-token shared projection.");
+    }
     const size_t k = routing.top_k;
     if (!hidden_states_2d || hidden_states_2d->ndim() != 2 || n != hidden_states_2d->size(0)) {
         throw std::invalid_argument("Gemma4 routing does not match the hidden-state batch.");
@@ -384,6 +429,9 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
     }
 
     auto gu_bank = gate_up_proj_.tensor();
+    if (tp_comm_ && !expert_map_) {
+        gu_bank = gu_bank->view({num_experts_, 2 * moe_intermediate_size_, hidden_size_});
+    }
     auto dn_bank = down_proj_.tensor();
 
     if (uses_device_experts(runtime.device().type())) {
@@ -391,9 +439,22 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
             throw std::invalid_argument("Gemma4 requires complete device routing for each token.");
         }
         // Preserve the unsharded top-k accumulator until after the reduction.
-        const bool reduce_fp32 = tp_comm_ && has_fp32_expert_partials<infini::ops::RoutedExperts>;
-        auto output = infinilm::runtime::Tensor::empty(
-            runtime, {n, hidden_size_}, reduce_fp32 ? infinilm::runtime::DataType::kFloat32 : dtype_);
+        const bool reduce_fp32 = tp_comm_ && (expert_map_ ? has_fp32_expert_partials<infini::ops::RoutedExperts> : has_fp32_width_partials<infini::ops::RoutedExperts>);
+        const size_t rows = shared_partial ? 2 : n;
+        auto sums = infinilm::runtime::Tensor::empty(
+            runtime, {rows, hidden_size_}, reduce_fp32 ? infinilm::runtime::DataType::kFloat32 : dtype_);
+        if (shared_partial) {
+            // The shared projection is already BF16. Widening it is exact,
+            // so the expert branch keeps its FP32 accumulation across ranks.
+            auto shared = sums->narrow({{0, 0, 1}});
+            auto local = (*shared_partial)->view({1, hidden_size_});
+            if (reduce_fp32) {
+                submit_required<infini::ops::Cast>(runtime, "Cast", local, shared);
+            } else {
+                shared->copy_from(runtime, local);
+            }
+        }
+        auto output = shared_partial ? sums->narrow({{0, 1, 1}}) : sums;
         if constexpr (has_expert_map<infini::ops::RoutedExperts>()) {
             const std::optional<infinilm::runtime::Tensor> map = expert_map_
                                                                    ? std::optional<infinilm::runtime::Tensor>{expert_map_}
@@ -408,15 +469,19 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
         }
         INFINILM_TRACE_OP(RoutedExperts, output);
         if (tp_comm_) {
-            // Each expert contributes on exactly one rank. Sum once before the output RMSNorm.
-            infinilm::engine::distributed::allreduce_(runtime, output, output, infinicclSum, tp_comm_);
+            // Combine complete experts or partial widths once before the output RMSNorm.
+            infinilm::engine::distributed::allreduce_(runtime, sums, sums, infinicclSum, tp_comm_);
             if (reduce_fp32) {
-                auto rounded = infinilm::runtime::Tensor::empty(runtime, {n, hidden_size_}, dtype_);
-                submit_required<infini::ops::Cast>(runtime, "Cast", output, rounded);
-                return rounded;
+                auto rounded = infinilm::runtime::Tensor::empty(runtime, {rows, hidden_size_}, dtype_);
+                submit_required<infini::ops::Cast>(runtime, "Cast", sums, rounded);
+                sums = rounded;
             }
         }
-        return output;
+        if (shared_partial) {
+            *shared_partial = sums->narrow({{0, 0, 1}})->view((*shared_partial)->shape());
+            return sums->narrow({{0, 1, 1}});
+        }
+        return sums;
     }
 
     if (k == 0 || k > num_experts_ || routing.topk_indices.size() != n * k

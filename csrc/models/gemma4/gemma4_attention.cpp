@@ -5,6 +5,8 @@
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "../models_registry.hpp"
+#include "gemma4_ops.hpp"
+#include "gemma4_precision.hpp"
 #include "gemma4_segmented_decode.hpp"
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
@@ -103,6 +105,17 @@ Gemma4RotaryCache::Gemma4RotaryCache(infinilm::runtime::Runtime &runtime,
     if (head_dim_ == 0 || head_dim_ % 2 != 0 || max_seq_len_ == 0) {
         throw std::invalid_argument("Gemma4RotaryCache requires positive even head_dim and positive max_seq_len");
     }
+#if defined(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX)
+    // The unfused path rounds both products like the fused cache writer.
+    using Type = infinilm::runtime::Device::Type;
+    const auto device = runtime.device().type();
+    if ((device == Type::kMars || device == Type::kMetax) && dtype_ == infinilm::runtime::DataType::kBFloat16) {
+        const auto indices = infini::ops::RotaryEmbedding::active_implementation_indices(device);
+        if (std::find(indices.begin(), indices.end(), INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX) != indices.end()) {
+            rope_config_.set_implementation_index(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX);
+        }
+    }
+#endif
     const size_t half_dim = head_dim_ / 2;
     std::vector<float> inv_freq(half_dim, 0.0f);
 
@@ -419,7 +432,14 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 // Older experimental providers placed writable caches before the attributes
 // and omitted release-mode bounds checks. Retain the standard path for them.
 #if defined(INFINI_OPS_FUSED_QKV_NORM_ROPE_CACHE_OUTPUTS_LAST)
-    if (infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedQkvNormRopeCache>(dev_type)) {
+    // The direct cache offset is a host scalar. Captured decode must always
+    // use the slot-aware writer, whose destination changes on every replay.
+    const bool device_qkv = !graph_decode && !recording && !is_kv_shared_ && !use_k_eq_v_
+                         && decode_single && device_decode_fusions(dev_type, tokens)
+                         && pos_2d->dtype() == infinilm::runtime::DataType::kInt64
+                         && q_raw->dtype() == infinilm::runtime::DataType::kBFloat16
+                         && !infini::ops::FusedQkvNormRopeCache::active_implementation_indices(dev_type).empty();
+    if (device_qkv || infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedQkvNormRopeCache>(dev_type)) {
         auto q_flat = q_raw->view({tokens, num_heads_, head_dim_});
         const auto q_out_shape = infinilm::runtime::Shape{tokens, num_heads_, head_dim_};
         auto q_out = decode_single
@@ -632,9 +652,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
             runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
             attn_softmax, mask, attn_softmax);
     }
-    infinilm::execution::submit<infini::ops::Softmax>(
-        runtime, dev_policy, softmax_config_,
-        attn_softmax, int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_softmax);
+    attention_softmax(runtime, attn_softmax, softmax_config_);
     INFINILM_TRACE_OP(CausalSoftmax, attn_softmax);
 
     // 7. Attn * V + o_proj

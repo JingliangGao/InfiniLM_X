@@ -31,7 +31,9 @@ public:
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
     Gemma4RouterOutput forward(infinilm::runtime::Runtime &runtime,
-                               const infinilm::runtime::Tensor &hidden_states_2d) const;
+                               const infinilm::runtime::Tensor &hidden_states_2d,
+                               const infinilm::runtime::Tensor &expert_weight,
+                               infinilm::runtime::Tensor &expert_input) const;
 
 private:
     size_t hidden_size_{0};
@@ -46,7 +48,6 @@ private:
     infinilm::weights::Weight per_expert_scale_;
 
     infinilm::runtime::Tensor norm_ones_;
-    infinilm::runtime::Tensor scaled_scale_;
     infinilm::runtime::Tensor per_expert_scale_f32_;
 };
 
@@ -58,9 +59,13 @@ public:
     Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg,
                       const infinilm::engine::distributed::RankInfo &rank, const infinilm::runtime::Tensor &expert_map);
 
+    bool can_pair_decode(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input) const;
+
+    // With a local shared projection, also replace it with its global sum.
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states_2d,
-                                      const Gemma4RouterOutput &routing) const;
+                                      const Gemma4RouterOutput &routing,
+                                      infinilm::runtime::Tensor *shared_partial = nullptr) const;
 
 private:
     size_t num_experts_{0};

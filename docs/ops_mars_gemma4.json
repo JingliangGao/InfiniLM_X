@@ -28,6 +28,24 @@
       0
     ]
   },
+  "clover_block_conv1d": {
+    "public_api_only": true
+  },
+  "clover_coreset": {
+    "public_api_only": true
+  },
+  "clover_live_mask": {
+    "public_api_only": true
+  },
+  "clover_local_memory": {
+    "public_api_only": true
+  },
+  "clover_mask_routes": {
+    "public_api_only": true
+  },
+  "clover_merge_moe": {
+    "public_api_only": true
+  },
   "convolution": {
     "implementations": [
       0
@@ -66,6 +84,16 @@
   },
   "fused_gated_delta_net_gating": {
     "public_api_only": true
+  },
+  "fused_qkv_norm_rope_cache": {
+    "implementations": [
+      0
+    ]
+  },
+  "fused_router_expert_norm": {
+    "implementations": [
+      0
+    ]
   },
   "gelu": {
     "implementations": [
@@ -143,7 +171,8 @@
   },
   "rotary_embedding": {
     "implementations": [
-      0
+      0,
+      1
     ]
   },
   "routed_experts": {

@@ -172,3 +172,51 @@ finally:
     assert devs == {DEVICE}, f"Unexpected execution devices for 26B-A4B MoE: {devs}"
     names = {record["operator_name"] for record in records}
     assert {"Cast", "RoutedExperts"} <= names
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("tokens", [1, 17])
+def test_gemma4_moe_tp_projection_pairing(tp_size, tokens):
+    import torch
+    import torch.nn.functional as F
+
+    # Compare a complete expert MLP with the sum of its rank-local outputs.
+    rng = torch.Generator().manual_seed(42)
+    e, h, width = 3, 16, 24
+    gu_key = "model.language_model.layers.0.experts.gate_up_proj"
+    down_key = "model.language_model.layers.0.experts.down_proj"
+    packed = torch.randn(e, 2 * width, h, generator=rng, dtype=torch.float64)
+    down = torch.randn(e, h, width, generator=rng, dtype=torch.float64)
+    x = torch.randn(e, tokens, h, generator=rng, dtype=torch.float64)
+    weights = {gu_key: packed, down_key: down}
+    assert _remap_gemma4(weights)[gu_key] is packed
+    mapped = _remap_gemma4(weights, tp_size=tp_size)
+    assert mapped[gu_key].shape == (e, 2, width, h)
+    assert mapped[gu_key].data_ptr() == packed.data_ptr()
+    assert mapped[down_key] is down
+
+    def project(gu, d):
+        gate, up = (x @ gu.transpose(-2, -1)).chunk(2, dim=-1)
+        return (F.gelu(gate, approximate="tanh") * up) @ d.transpose(-2, -1)
+
+    partials = [
+        project(gu.contiguous().flatten(1, 2), d)
+        for gu, d in zip(
+            mapped[gu_key].chunk(tp_size, dim=2),
+            mapped[down_key].chunk(tp_size, dim=2),
+        )
+    ]
+    torch.testing.assert_close(sum(partials), project(packed, down))
+
+
+def test_gemma4_moe_tp_native_checkpoint_view():
+    import numpy as np
+    from infinilm import _core
+
+    key = "model.language_model.layers.0.experts.gate_up_proj"
+    source = _core.from_numpy(np.arange(2 * 16 * 4, dtype=np.float32).reshape(2, 16, 4))
+    view = _remap_gemma4({key: source}, tp_size=2)[key]
+    assert tuple(view.shape) == (2, 2, 8, 4)
+    assert view.data_ptr() == source.data_ptr()
+    with pytest.raises(ValueError, match="TP=3"):
+        _remap_gemma4({key: source}, tp_size=3)

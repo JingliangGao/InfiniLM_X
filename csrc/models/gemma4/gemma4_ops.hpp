@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../../execution/submit.hpp"
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -16,6 +18,15 @@ class RoutedExperts;
 } // namespace infini::ops
 
 namespace infinilm::models::gemma4 {
+
+inline bool device_decode_fusions(infinilm::runtime::Device::Type device, size_t tokens) {
+    using Type = infinilm::runtime::Device::Type;
+    if (tokens != 1 || (device != Type::kMars && device != Type::kMetax)) {
+        return false;
+    }
+    const auto *value = std::getenv("INFINILM_GEMMA4_DEVICE_DECODE");
+    return value && std::strcmp(value, "1") == 0;
+}
 
 template <class Op, class = void>
 inline constexpr bool has_public_op = false;
@@ -40,6 +51,13 @@ inline constexpr bool has_fp32_expert_partials = false;
 
 template <class Op>
 inline constexpr bool has_fp32_expert_partials<Op, std::void_t<decltype(Op::kFp32ExpertPartials)>> = Op::kFp32ExpertPartials;
+
+// A mapped-only provider cannot return FP32 width-sharded outputs.
+template <class Op, class = void>
+inline constexpr bool has_fp32_width_partials = false;
+
+template <class Op>
+inline constexpr bool has_fp32_width_partials<Op, std::void_t<decltype(Op::kFp32WidthPartials)>> = Op::kFp32WidthPartials;
 
 template <class Op>
 void require_provider(infinilm::runtime::Runtime &runtime, const char *name) {

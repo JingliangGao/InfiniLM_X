@@ -200,7 +200,8 @@ Gemma4MLP::Gemma4MLP(infinilm::runtime::Runtime &runtime,
 }
 
 infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime,
-                                             const infinilm::runtime::Tensor &hidden_states) const {
+                                             const infinilm::runtime::Tensor &hidden_states,
+                                             bool defer_reduction) const {
     auto x = hidden_states;
     const bool decode_single = (x->ndim() == 3 && x->size(0) == 1 && x->size(1) == 1);
 #if defined(INFINI_OPS_BASE_GEMV_GATE_UP_GELU_TANH_MUL_H_)
@@ -267,6 +268,11 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
         activation = gate;
     }
 
+    if (defer_reduction) {
+        // Only the MoE decode caller can defer this sum. BaseLinear returns
+        // the local projection without RowParallelLinear's collective.
+        return down_proj_->BaseLinear::forward(runtime, activation);
+    }
     if (decode_single) {
         return linear_forward_reuse(*down_proj_, runtime, activation, down_proj_buf_, true);
     }
@@ -443,14 +449,20 @@ void Gemma4DecoderLayer::forward_with_residual(
     }
 
     // 2. Feed-forward block (pre_feedforward_layernorm is fused above).
-    h = mlp_->forward(runtime, h);
+    const bool paired = enable_moe_block_ && experts_->can_pair_decode(runtime, h);
+    h = mlp_->forward(runtime, h, paired);
     if (enable_moe_block_) {
-        auto h1 = post_feedforward_layernorm_1_->forward(runtime, h);
         const size_t ntokens = residual->numel() / hidden_size_;
         auto flat_residual = residual->contiguous(runtime)->view({ntokens, hidden_size_});
-        auto routing = router_->forward(runtime, flat_residual);
-        auto h2_in = pre_feedforward_layernorm_2_->forward(runtime, flat_residual);
-        auto h2 = experts_->forward(runtime, h2_in, routing)->view(residual->shape());
+        infinilm::runtime::Tensor h2_in;
+        auto routing = router_->forward(runtime, flat_residual, pre_feedforward_layernorm_2_->weight(), h2_in);
+        if (!h2_in) {
+            h2_in = pre_feedforward_layernorm_2_->forward(runtime, flat_residual);
+        }
+        auto h2 = experts_->forward(runtime, h2_in, routing, paired ? &h : nullptr)->view(residual->shape());
+        // Both normalizations must see global sums, even when the two
+        // independent projections shared one collective.
+        auto h1 = post_feedforward_layernorm_1_->forward(runtime, h);
         h2 = post_feedforward_layernorm_2_->forward(runtime, h2);
         gpu_add_inplace(runtime, h1, h2);
         h = h1;
@@ -580,7 +592,13 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
             runtime, {rows.size()}, infinilm::runtime::DataType::kInt32);
         runtime.memcpyH2D(expert_map->data(), rows.data(), rows.size() * sizeof(int32_t), false);
     } else if (cfg_.enable_moe_block && tp_size_ != 1) {
-        throw std::invalid_argument("Gemma4 multi-rank MoE requires explicit local_allreduce expert parallelism.");
+        using Type = infinilm::runtime::Device::Type;
+        if (cfg_.dtype != infinilm::runtime::DataType::kBFloat16
+            || (device_.type() != Type::kMars && device_.type() != Type::kMetax)
+            || cfg_.moe_intermediate_size == 0 || cfg_.moe_intermediate_size % tp_size_ != 0) {
+            throw std::invalid_argument("Gemma4 expert tensor parallelism requires BF16 Mars or MetaX and evenly split expert widths.");
+        }
+        require_provider<infini::ops::RoutedExperts>(runtime, "RoutedExperts");
     }
     const auto layer_range = gemma4_pipeline_layer_range(
         cfg_.num_hidden_layers, pp_size_, pp_stage_);

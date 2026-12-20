@@ -35,7 +35,8 @@ public:
     }
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
-                                      const infinilm::runtime::Tensor &hidden_states) const;
+                                      const infinilm::runtime::Tensor &hidden_states,
+                                      bool defer_reduction = false) const;
 
 private:
     std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
