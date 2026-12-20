@@ -87,19 +87,42 @@ def test_paired_reduction(ep):
             if event["event"] == "allreduce" and event["phase"] == "decode":
                 calls[mode][event["device"], event["bytes"]] += 1
     assert len(outputs["0"]) == STEPS and outputs["1"] == outputs["0"]
-    expected = (STEPS - 1) * config["num_hidden_layers"]
-    by_rank = {device for device, _ in calls["0"]}
+    _check_reductions(
+        calls, config["hidden_size"], (STEPS - 1) * config["num_hidden_layers"]
+    )
+
+
+def _check_reductions(calls, hidden_size, expected):
+    """Test both SDK contracts and preserve every unrelated collective."""
+    baseline, paired = calls["0"], calls["1"]
+    by_rank = {device for device, _ in baseline}
     assert len(by_rank) == 2
-    shared_bytes = 2 * config["hidden_size"]
-    expert_bytes = shared_bytes * 2
-    # Each decoder layer replaces two sums with one. Unrelated collectives
-    # (attention and the vocabulary head) must remain unchanged.
-    target = calls["0"].copy()
-    for device in by_rank:
-        target[device, shared_bytes] -= expected
-        target[device, expert_bytes] -= expected
-        target[device, 2 * expert_bytes] += expected
-    assert calls["1"] == target
+    shared_bytes = 2 * hidden_size
+    # The expert reduction can be BF16 or FP32. Both ranks must use the same
+    # format. Where the sizes coincide, require two independent baseline sums.
+    for expert_bytes in (shared_bytes, 2 * shared_bytes):
+        target = baseline.copy()
+        for device in by_rank:
+            target[device, shared_bytes] -= expected
+            target[device, expert_bytes] -= expected
+            target[device, 2 * expert_bytes] += expected
+        if all(n >= 0 for n in target.values()) and paired == +target:
+            return
+    pytest.fail(f"Unexpected AllReduce sizes. Baseline {baseline}, paired {paired}")
+
+
+@pytest.mark.parametrize("expert_bytes", [16, 32])
+def test_reduction_trace_contract(expert_bytes):
+    calls = {"0": Counter(), "1": Counter()}
+    for rank in ("mars:0", "mars:1"):
+        calls["0"][rank, 16] += 6  # Shared MLP and attention.
+        calls["0"][rank, expert_bytes] += 3
+        calls["1"][rank, 16] += 3
+        calls["1"][rank, 2 * expert_bytes] += 3
+    _check_reductions(calls, 8, 3)
+    calls["1"]["mars:1", 16] += 1
+    with pytest.raises(pytest.fail.Exception, match="Unexpected AllReduce"):
+        _check_reductions(calls, 8, 3)
 
 
 if __name__ == "__main__":

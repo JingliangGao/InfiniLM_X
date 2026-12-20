@@ -44,6 +44,23 @@ def loaded_libraries():
     )
 
 
+def comparison_lengths(reference, tokens):
+    """Count identical tokens and the logits rows generated from a common prefix."""
+    if len(reference) != len(tokens):
+        raise ValueError("graph reference length differs from the generated sequence")
+    for i, (expected, actual) in enumerate(zip(reference, tokens)):
+        if expected != actual:
+            return i, i + 1
+    return len(tokens), len(tokens)
+
+
+def validate_capture(key, tokens, logits, count):
+    if len(tokens) != count or len(logits) != count:
+        raise ValueError(f"{key} expected {count} tokens and matching logits rows")
+    if not np.isfinite(logits).all():
+        raise ValueError(f"{key} produced non-finite logits")
+
+
 def check(args, runner):
     graph = args.mode != "eager"
     config = json.loads((args.model / "config.json").read_text())
@@ -72,10 +89,11 @@ def check(args, runner):
     def run(case, count, length=None):
         data = runner.run(case, count, True, capture_logits=True)
         n = len(data["input_ids"])
-        assert length is None or n == length, (n, length)
+        if length is not None and n != length:
+            raise ValueError(f"{case.id} expected {length} input tokens, received {n}")
         tokens = data["token_ids"]
         logits = np.stack(data["logits"])
-        assert len(tokens) == len(logits) == count and np.isfinite(logits).all()
+        validate_capture(case.id, tokens, logits, count)
         key = case.id
         item = {
             "length": n,
@@ -85,30 +103,28 @@ def check(args, runner):
         }
         if key in results:
             for field, value in item.items():
-                assert results[key][field] == value, (key, field, "repeat mismatch")
+                if results[key][field] != value:
+                    raise RuntimeError(f"{key} {field} changed on repeat")
             return n
         results[key] = item
         path = root / f"{key}.npy"
         if graph:
             ref = reference[key]
-            assert ref["input"] == item["input"]
-            stop = next(
-                (
-                    i + 1
-                    for i, (x, y) in enumerate(zip(ref["tokens"], tokens))
-                    if x != y
-                ),
-                count,
-            )
+            if ref["input"] != item["input"]:
+                raise ValueError(f"{key} graph input differs from eager")
+            common, stop = comparison_lengths(ref["tokens"], tokens)
             item["same_tokens"] = tokens == ref["tokens"]
             item["same_logits"] = item["logits"] == ref["logits"]
-            item["common_steps"] = stop
+            item["common_steps"] = common
+            item["compared_steps"] = stop
             if captured is not None:
                 item["matches_capture"] = all(
                     item[field] == captured[key][field]
                     for field in ("input", "tokens", "logits")
                 )
             expected = np.load(path, mmap_mode="r")
+            if expected.shape != logits.shape or digest(expected) != ref["logits"]:
+                raise ValueError(f"{key} saved logits differ from the eager report")
             item["first_equal"] = np.array_equal(expected[0], logits[0])
             item["max_abs"] = float(np.abs(expected[:stop] - logits[:stop]).max())
         else:
@@ -148,18 +164,26 @@ def check(args, runner):
                 report["free_bytes"].append(free_memory())
         report["execution"] = runner.execution
         print(runner.execution, report["free_bytes"], flush=True)
-        assert runner.execution[mode]["steps"] == steps + 7 * args.rounds
-        assert runner.execution["eager"]["steps"] == prefills + args.rounds
-        assert set(runner.execution) == {"eager", mode}
-        if mode == "device_graph":
-            assert runner.execution[mode]["example"]["device_graph_segments"] == 1
+        required = {mode: steps + 7 * args.rounds, "eager": prefills + args.rounds}
+        actual = {k: v["steps"] for k, v in runner.execution.items()}
+        if actual != required:
+            raise RuntimeError(f"expected execution counts {required}, got {actual}")
+        if (
+            mode == "device_graph"
+            and runner.execution[mode]["example"]["device_graph_segments"] != 1
+        ):
+            raise RuntimeError("expected exactly one device graph segment")
     (root / f"{args.mode}.json").write_text(json.dumps(report, indent=2))
     if graph:
-        assert all(x["first_equal"] for x in results.values())
+        required_fields = ["first_equal"]
         if captured is not None:
-            assert all(x["matches_capture"] for x in results.values())
+            required_fields.append("matches_capture")
         if args.mode == "mixed_graph":
-            assert all(x["same_logits"] and x["same_tokens"] for x in results.values())
+            required_fields.extend(("same_logits", "same_tokens"))
+        for key, result in results.items():
+            for field in required_fields:
+                if not result[field]:
+                    raise RuntimeError(f"{key} failed graph validation for {field}")
 
 
 def main():

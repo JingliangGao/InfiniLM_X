@@ -8,9 +8,13 @@ import numpy as np
 import pytest
 
 
-def test_graph_decode_matches_eager(monkeypatch):
+def _graph_model():
     default = os.getenv("GEMMA4_E2B_MODEL_DIR", "/data/models/gemma-4-E2B-it")
-    model = Path(os.getenv("GEMMA4_GRAPH_MODEL_DIR", default))
+    return Path(os.getenv("GEMMA4_GRAPH_MODEL_DIR", default))
+
+
+def test_graph_decode_matches_eager(monkeypatch):
+    model = _graph_model()
     if not (model / "config.json").exists():
         pytest.skip(f"Gemma 4 weights unavailable at {model}")
     if os.getenv("GEMMA4_DEVICE", "metax") not in ("metax", "mars"):
@@ -68,7 +72,7 @@ def test_graph_decode_matches_eager(monkeypatch):
 
 def test_graph_capacity_recovery(monkeypatch):
     """Exercise both sides of the static cache limit on one live engine."""
-    model = Path(os.getenv("GEMMA4_E2B_MODEL_DIR", "/data/models/gemma-4-E2B-it"))
+    model = _graph_model()
     if not (model / "config.json").exists():
         pytest.skip(f"Gemma 4 weights unavailable at {model}")
     device = os.getenv("GEMMA4_DEVICE", "metax")
@@ -81,7 +85,7 @@ def test_graph_capacity_recovery(monkeypatch):
     from workloads import Case
 
     monkeypatch.setenv("INFINILM_REQUIRE_DEVICE_GRAPH", "1")
-    capacity = 4096
+    capacity = int(os.getenv("GEMMA4_GRAPH_CACHE_LEN", "4096"))
     runner = NativeRunner(model, device, 1, capacity, graph=True)
     try:
         short = Case("short", "text", " hello" * 16)
@@ -103,10 +107,11 @@ def test_graph_capacity_recovery(monkeypatch):
             out = runner.run(short, 8, True, capture_logits=True)
             assert out["token_ids"] == ref["token_ids"]
             np.testing.assert_array_equal(out["logits"], ref["logits"])
-        # Cross multiple windows without resetting the graph. Avoid retaining
-        # thousands of vocabulary-sized logits on the host for this check.
-        long_case = Case("long", "text", "Count from one to ten.")
-        long_count = 2049
+        # Exercise a long generation without overflowing shortened 31B caches.
+        # Use a distinct prompt with a known length near the capacity limit.
+        long_case = Case("long", "text", " hello" * 32)
+        long_count = min(2049, capacity - (32 + overhead) + 1)
+        assert long_count > 1, "cache is too small to exercise graph decode"
         first = runner.run(long_case, long_count, True)
         reset = runner.run(short, 8, True, capture_logits=True)
         np.testing.assert_array_equal(reset["logits"], ref["logits"])

@@ -20,6 +20,32 @@ def benchmark(monkeypatch):
     return module
 
 
+@pytest.mark.parametrize(
+    "generated,common,compared", [([1, 2], 2, 2), ([0, 2], 0, 1), ([1, 0], 1, 2)]
+)
+def test_graph_reference_prefix(benchmark, generated, common, compared):
+    import graph_stability as stability
+
+    assert stability.comparison_lengths([1, 2], generated) == (common, compared)
+    with pytest.raises(ValueError, match="length"):
+        stability.comparison_lengths([1, 2], generated[:1])
+
+
+def test_graph_rejects_invalid_capture_in_optimized_python(benchmark):
+    import subprocess
+
+    # Load the script with assertions disabled and run the real validator.
+    cmd = "import graph_stability as g; g.validate_capture('image', [1], g.np.array([[float('nan')]]), 1)"
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", cmd],
+        cwd=Path(benchmark.__file__).parent,
+        text=True,
+        capture_output=True,
+    )
+    assert proc.returncode != 0
+    assert "non-finite logits" in proc.stderr
+
+
 def test_native_timing_uses_actual_input_and_token_arrivals(benchmark, monkeypatch):
     from runners import NativeRunner
     from workloads import Case
@@ -435,7 +461,7 @@ def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path):
     report = json.loads((tmp_path / "host_replay.json").read_text(encoding="utf8"))
     assert report["cases"]["window"]["matches_capture"]
     assert report["cases"]["window"]["max_abs"] == 0.5
-    with pytest.raises(AssertionError, match="repeat mismatch"):
+    with pytest.raises(RuntimeError, match="changed on repeat"):
         stability.check(args, Runner(drift=True))
 
 
