@@ -24,12 +24,12 @@ class CloverResult:
 class CloverGenerator:
     """Run greedy diffusion with clean prefix state and causal block replay."""
 
-    # Canonical device.type -> Torch device string (Hygon DTK Torch exposes
-    # its GPUs through the regular torch.cuda namespace).
+    # Hygon DTK and Mars HPCC expose their GPUs through torch.cuda.
     _TORCH_DEVICE = {
         "cpu": "cpu",
         "cuda": "cuda",
         "hygon": "cuda",
+        "mars": "cuda",
         "metax": "metax",
         "iluvatar": "iluvatar",
         "mlu": "mlu",

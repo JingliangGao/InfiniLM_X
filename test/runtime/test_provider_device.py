@@ -27,6 +27,8 @@ def test_provider_runtime(backend):
         assert core.get_device() == target
         assert core.from_list([1], dtype=core.int32).device == core.device("cpu")
         torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("requires a CUDA-compatible Torch build for tensor import")
         tensor = torch.ones(4, device="cuda:0")
         assert core.from_torch(tensor, device=target).device == target
     finally:
