@@ -75,7 +75,6 @@ end
 if os.isdir(ASCEND_ROOT .. "/include") then
     add_includedirs(ASCEND_ROOT .. "/include")
     add_linkdirs(ASCEND_ROOT .. "/lib64")
-    -- 添加宏定义，使 Kimi K3 权重路径依赖 Ascend 专属算子（MatmulWeightNz/TransMatmulWeightNz）   JingliangGao 2026/12/08/ 
     add_defines("INFINILM_ENABLE_ASCEND_NZ")
 end
 if os.isdir(MUSA_ROOT .. "/include") then
@@ -202,6 +201,7 @@ target("test_post_load_traversal")
     add_files("csrc/config/model_config.cpp", "csrc/config/quant_config.cpp")
     add_files("csrc/layers/quantization/base_quantization.cpp", "csrc/layers/quantization/none_quantization.cpp")
     add_files("csrc/layers/quantization/awq.cpp", "csrc/layers/quantization/gptq.cpp")
+    add_files("csrc/layers/quantization/compressed_tensors.cpp")
     add_files("csrc/layers/quantization/w4_execution.cpp", "csrc/layers/quantization/w4_marlin_adapter.cpp")
     add_files("csrc/engine/distributed/communication_group.cpp",
               "csrc/engine/distributed/tcp_rendezvous.cpp",

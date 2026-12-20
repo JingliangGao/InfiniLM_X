@@ -468,11 +468,17 @@ def load_model_state_dict_by_file(
                             for name, info in shard.tensors.items()
                             if _is_qwen_offset_norm(name)
                         )
-                if is_pipeline_parallel and shard_raw:
+                # Gemma4 keeps source names. Other remappers may split or rename
+                # weights before the stage-local filter can select them.
+                if is_pipeline_parallel and shard_raw and is_gemma4:
                     with SafeTensorsMmap(file_path) as shard:
-                        local_keys = set(shard.tensors) & model_key_set
-                        if selection.get("keys") is not None:
-                            local_keys &= set(selection["keys"])
+                        local_keys = model_key_set.intersection(shard.tensors)
+                        if (
+                            tie_word_embeddings
+                            and "lm_head.weight" in model_key_set
+                            and tie_embedding_key in shard.tensors
+                        ):
+                            local_keys.add(tie_embedding_key)
                         selection["keys"] = sorted(local_keys)
                 params = _load_checkpoint_shard(
                     file_path, None, (), raw=shard_raw, **selection

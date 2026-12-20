@@ -75,6 +75,63 @@ class RawCheckpointLoadingTest(unittest.TestCase):
                     )
                     self.assertIs(result[gated_key], gated)
 
+    def test_pipeline_reads_sources_before_remapping(self):
+        prefix = "model.language_model.layers.0.linear_attn.in_proj_"
+        packed = prefix + "qkv.weight"
+        embed = "model.language_model.embed_tokens.weight"
+        head = "lm_head.weight"
+        for model_type, config, entries, expected in (
+            (
+                "qwen3_5",
+                {"linear_key_head_dim": 1, "linear_num_key_heads": 1},
+                [(packed, "F32", [3, 1], struct.pack("<3f", 2, 3, 5))],
+                {prefix + name + ".weight": val for name, val in zip("qkv", [2, 3, 5])},
+            ),
+            (
+                "gemma4",
+                {"tie_word_embeddings": True},
+                [(embed, "F32", [1, 1], struct.pack("<f", 7))],
+                {head: 7},
+            ),
+            (
+                "gemma4",
+                {"tie_word_embeddings": True},
+                [
+                    (embed, "F32", [1, 1], struct.pack("<f", 7)),
+                    (head, "F32", [1, 1], struct.pack("<f", 11)),
+                ],
+                {head: 11},
+            ),
+        ):
+            with (
+                self.subTest(model=model_type, expected=expected),
+                tempfile.TemporaryDirectory() as root,
+            ):
+                config = {"model_type": model_type, "text_config": config}
+                Path(root, "config.json").write_text(json.dumps(config))
+                _write_shard(Path(root, "a.safetensors"), entries)
+                seen = {}
+
+                def publish(tensors, strict):
+                    for key, tensor in tensors.items():
+                        self.assertNotIn(key, seen)
+                        seen[key] = ctypes.c_float.from_address(tensor.data_ptr()).value
+
+                model = SimpleNamespace(
+                    hf_config=config,
+                    distributed_config=SimpleNamespace(pp_size=2),
+                    state_dict_keyname=lambda: list(expected),
+                    state_dict=lambda: _parameter_metadata(
+                        dict.fromkeys(expected, infinicore.float32)
+                    ),
+                    load_state_dict=publish,
+                    process_weights_after_loading=lambda: None,
+                )
+                loading.load_model_state_dict_by_file(
+                    model, root, dtype=infinicore.float32
+                )
+                self.assertEqual(seen, expected)
+
     def test_mamba_raw_remap_cross_shard_real_head_and_owner(self):
         embed_name = "backbone.embeddings.weight"
         source_name = "backbone.layers.0.mixer.conv1d.weight"
