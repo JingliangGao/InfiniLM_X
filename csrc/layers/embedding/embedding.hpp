@@ -56,6 +56,9 @@ public:
      */
     Tensor forward(Runtime &runtime, const Tensor &indices) const;
 
+    // Reuses contiguous storage with matching shape, dtype and device.
+    Tensor forward_into(Runtime &runtime, const Tensor &indices, Tensor &out) const;
+
     // Module information
     size_t num_embeddings() const { return num_embeddings_; }
     size_t embedding_dim() const { return embedding_dim_; }

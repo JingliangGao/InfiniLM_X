@@ -3,7 +3,9 @@
 #include "../linear/dense.hpp"
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
+#ifdef INFINILM_ENABLE_ASCEND_NZ
 #include <base/trans_matmul_weight_nz.h>
+#endif
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -81,9 +83,14 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     auto input_contiguous = input->contiguous(runtime);
 
     if (current_layout == WeightLayout::AscendNz) {
+#ifdef INFINILM_ENABLE_ASCEND_NZ
         auto output = infinilm::layers::linear::dense_projection_nz(
             runtime, input_contiguous, weight, bias_opt, alpha, output_dtype_);
         return narrow_nz_output(runtime, output, weight);
+#else
+        throw std::runtime_error(
+            "Ascend FRACTAL_NZ weight layout requires an Ascend build of InfiniOps");
+#endif
     }
     if (current_layout == WeightLayout::PackedNd) {
         return infinilm::layers::linear::dense_projection(
@@ -91,6 +98,71 @@ infinilm::runtime::Tensor NoneQuantization::forward(
             bias_opt, alpha, output_dtype_, true);
     }
     return infinilm::layers::linear::dense_projection(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)), bias_opt, alpha, output_dtype_, false);
+}
+
+infinilm::runtime::Tensor NoneQuantization::forward_into(
+    infinilm::runtime::Runtime &runtime,
+    const ParamsMap &params,
+    const infinilm::runtime::Tensor &input,
+    bool has_bias,
+    float alpha,
+    infinilm::runtime::Tensor output) const {
+    if (!output) {
+        return {};
+    }
+    auto weight = params.at("weight");
+    std::optional<infinilm::runtime::Tensor> bias_opt;
+    if (has_bias) {
+        bias_opt = params.at("bias");
+    }
+    const auto current_layout = weight_layout(weight);
+    if (current_layout == WeightLayout::AscendNz || !input || input->ndim() == 0
+        || !weight || weight->ndim() != 2 || !output->is_contiguous()
+        || output->device() != runtime.device() || output->ndim() != input->ndim()
+        || output->dtype() != output_dtype_.value_or(input->dtype())) {
+        return {};
+    }
+    const size_t last = input->ndim() - 1;
+    for (size_t i = 0; i < last; ++i) {
+        if (input->size(i) != output->size(i)) {
+            return {};
+        }
+    }
+    if (output->size(last) != weight->size(current_layout == WeightLayout::PackedNd ? 1 : 0)) {
+        return {};
+    }
+    const bool packed = current_layout == WeightLayout::PackedNd;
+    // dense_projection validates in place. Preflight only when preparing
+    // a view could allocate memory or record a Copy before that validation.
+    if (input->is_contiguous() && (packed || weight->is_contiguous())) {
+        return infinilm::layers::linear::dense_projection(
+            runtime, input, weight, bias_opt, alpha, output_dtype_, packed, output);
+    }
+    infinilm::layers::linear::validate_projection(
+        runtime, input, weight, bias_opt, output->dtype(), packed);
+    auto input_contiguous = input->contiguous(runtime);
+    if (!packed) {
+        weight = weight->contiguous(runtime);
+    }
+    return infinilm::layers::linear::dense_projection(
+        runtime, input_contiguous, weight, bias_opt, alpha, output_dtype_, packed, output);
+}
+
+std::optional<size_t> NoneQuantization::local_output_features(const ParamsMap &params) const {
+    const auto weight_it = params.find("weight");
+    if (weight_it == params.end() || !weight_it->second) {
+        return std::nullopt;
+    }
+    const auto &weight = weight_it->second;
+    switch (weight_layout(weight)) {
+    case WeightLayout::None:
+        return weight->ndim() == 2 ? std::optional<size_t>{weight->size(0)} : std::nullopt;
+    case WeightLayout::PackedNd:
+        return weight->ndim() == 2 ? std::optional<size_t>{weight->size(1)} : std::nullopt;
+    case WeightLayout::AscendNz:
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 std::vector<SplitParam> NoneQuantization::split_params(
@@ -138,7 +210,12 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
     }
     const auto weight_it = params.find("weight");
     auto self = std::const_pointer_cast<BaseQuantization>(shared_from_this());
-    infinilm::runtime::Tensor source, permuted, pending, padded, nz_weight;
+    infinilm::runtime::Tensor source, permuted, pending;
+#ifdef INFINILM_ENABLE_ASCEND_NZ
+    infinilm::runtime::Tensor padded, nz_weight;
+#else
+    (void)split_dim;
+#endif
     if (weight_it != params.end()) {
         source = weight_it->second;
         if (!source || source->device() != runtime.device()) {
@@ -151,6 +228,8 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             weight_it->second = pending;
             set_weight_layout(pending, WeightLayout::PackedNd);
 
+            // Keep PackedNd when the SDK does not provide the optional NZ operators.
+#ifdef INFINILM_ENABLE_ASCEND_NZ
             const auto dtype = pending->dtype();
             const bool dtype_eligible = dtype == infinilm::runtime::DataType::kFloat16
                                      || dtype == infinilm::runtime::DataType::kBFloat16;
@@ -179,6 +258,7 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
                 erase_weight_layout(pending);
                 set_weight_layout(nz_weight, WeightLayout::AscendNz, packed_n);
             }
+#endif
         } catch (...) {
             const auto failure = std::current_exception();
             try {

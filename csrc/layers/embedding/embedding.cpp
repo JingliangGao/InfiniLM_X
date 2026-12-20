@@ -41,6 +41,11 @@ Embedding::Embedding(Runtime &runtime, size_t num_embeddings, size_t embedding_d
 }
 
 Tensor Embedding::forward(Runtime &runtime, const Tensor &indices) const {
+    Tensor out;
+    return forward_into(runtime, indices, out);
+}
+
+Tensor Embedding::forward_into(Runtime &runtime, const Tensor &indices, Tensor &out) const {
     runtime.assertOwnerThread();
     const auto weights = weight_.tensor();
     if (runtime.device() != device_ || indices->device() != device_ || weights->device() != device_) {
@@ -48,7 +53,9 @@ Tensor Embedding::forward(Runtime &runtime, const Tensor &indices) const {
     }
     auto output_shape = indices->shape();
     output_shape.push_back(embedding_dim_);
-    auto out = Tensor::empty(runtime, output_shape, weights->dtype());
+    if (!out || out->shape() != output_shape || out->dtype() != weights->dtype() || out->device() != runtime.device() || !out->is_contiguous()) {
+        out = Tensor::empty(runtime, output_shape, weights->dtype());
+    }
     auto input = indices->contiguous(runtime);
     const auto config = infini::ops::Embedding::DefaultConfig(
         runtime.device().type());

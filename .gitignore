@@ -3,6 +3,12 @@
 build/
 python/infinilm/lib/*.so
 
+# compile legacy and unused files
+python/_infinilm*.so
+python/infinilm/_lib/*.so
+python/infinilm/licenses/InfiniOps/
+outputs/
+
 # MacOS Cache
 .DS_Store
 

@@ -10,7 +10,9 @@
     ]
   },
   "cast": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "cat": {
     "public_api_only": true
@@ -19,6 +21,29 @@
     "public_api_only": true
   },
   "chunk_gated_delta_rule": {
+    "public_api_only": true
+  },
+  "clip": {
+    "implementations": [
+      0
+    ]
+  },
+  "clover_block_conv1d": {
+    "public_api_only": true
+  },
+  "clover_coreset": {
+    "public_api_only": true
+  },
+  "clover_live_mask": {
+    "public_api_only": true
+  },
+  "clover_local_memory": {
+    "public_api_only": true
+  },
+  "clover_mask_routes": {
+    "public_api_only": true
+  },
+  "clover_merge_moe": {
     "public_api_only": true
   },
   "convolution": {
@@ -48,7 +73,9 @@
     "public_api_only": true
   },
   "flash_attn_with_kvcache": {
-    "public_api_only": true
+    "implementations": [
+      1
+    ]
   },
   "fused_add_rms_norm": {
     "implementations": [
@@ -57,6 +84,16 @@
   },
   "fused_gated_delta_net_gating": {
     "public_api_only": true
+  },
+  "fused_qkv_norm_rope_cache": {
+    "implementations": [
+      0
+    ]
+  },
+  "fused_router_expert_norm": {
+    "implementations": [
+      0
+    ]
   },
   "gelu": {
     "implementations": [
@@ -123,7 +160,9 @@
     ]
   },
   "reshape_and_cache_flash": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "rms_norm": {
     "implementations": [
@@ -131,6 +170,12 @@
     ]
   },
   "rotary_embedding": {
+    "implementations": [
+      0,
+      1
+    ]
+  },
+  "routed_experts": {
     "implementations": [
       0
     ]
@@ -157,6 +202,11 @@
     ]
   },
   "softmax": {
+    "implementations": [
+      0
+    ]
+  },
+  "softplus": {
     "implementations": [
       0
     ]

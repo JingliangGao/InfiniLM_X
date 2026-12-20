@@ -12,6 +12,11 @@ MASK_ID = 2
 TIED = torch.tensor([[0.0, 0.0, -torch.inf, -torch.inf]])
 
 
+def test_mars_torch_device_keeps_rank():
+    generator = CloverGenerator.__new__(CloverGenerator)
+    assert generator._torch_device_str(Mock(type="mars", index=1)) == "cuda:1"
+
+
 def make_generator(*, block_size=2, threshold=0.5):
     """A generator whose model is a mock: only the Python loop runs."""
     generator = CloverGenerator.__new__(CloverGenerator)

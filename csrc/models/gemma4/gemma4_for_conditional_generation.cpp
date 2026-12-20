@@ -6,6 +6,7 @@
 #include "../../layers/linear/dense.hpp"
 #include "../models_registry.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -14,9 +15,27 @@
 namespace infinilm::models::gemma4 {
 namespace {
 
+infinilm::runtime::Tensor pack_image_pair(infinilm::runtime::Runtime &runtime,
+                                          const std::vector<infinilm::runtime::Tensor> &tensors,
+                                          size_t first) {
+    const auto &image = tensors[first];
+    const size_t rows = image->size(0);
+    auto packed = infinilm::runtime::Tensor::empty(runtime, {2 * rows, image->size(1)}, image->dtype());
+    for (size_t slot = 0; slot < 2; ++slot) {
+        auto dst = packed->narrow({{0, slot * rows, rows}});
+        infinilm::execution::submit<infini::ops::Copy>(
+            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+            tensors[first + slot], false, dst);
+    }
+    return packed;
+}
+
 std::vector<int64_t> read_i64_tensor(infinilm::runtime::Runtime &runtime,
                                      const infinilm::runtime::Tensor &t) {
-    auto c = t->contiguous(runtime);
+    if (!t || t->dtype() != infinilm::runtime::DataType::kInt64) {
+        throw std::invalid_argument("Gemma 4 media grids and bounds must contain int64 values.");
+    }
+    auto c = t->is_contiguous() ? t : t->contiguous(runtime);
     std::vector<int64_t> out(c->numel());
     if (out.empty()) {
         return out;
@@ -36,12 +55,15 @@ Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
                          const Gemma4VisionConfigData &vcfg,
                          const Gemma4AudioConfigData &acfg,
                          const infinilm::engine::distributed::RankInfo &rank,
-                         infinilm::backends::AttentionBackend attention_backend)
-    : cfg_(cfg), vcfg_(vcfg), acfg_(acfg) {
+                         infinilm::backends::AttentionBackend attention_backend,
+                         const infinilm::layers::moe::EPConfig &ep)
+    : cfg_(cfg), vcfg_(vcfg), acfg_(acfg),
+      pp_size_(static_cast<size_t>(rank.pp_size)),
+      pp_stage_(static_cast<size_t>(rank.pp_stage)) {
     language_model_ = this->bind_child(
         "language_model",
-        std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend));
-    if (vcfg_.enabled) {
+        std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend, ep));
+    if ((pp_size_ == 1 || pp_stage_ == 0) && vcfg_.enabled) {
         vision_tower_ = this->bind_child(
             "vision_tower",
             std::make_shared<Gemma4VisionModel>(runtime, vcfg_));
@@ -50,7 +72,7 @@ Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
             std::make_shared<Gemma4MultimodalEmbedder>(
                 runtime, vcfg_.hidden_size, cfg_.hidden_size, vcfg_.rms_norm_eps, vcfg_.dtype));
     }
-    if (acfg_.enabled) {
+    if ((pp_size_ == 1 || pp_stage_ == 0) && acfg_.enabled) {
         audio_tower_ = this->bind_child(
             "audio_tower",
             std::make_shared<Gemma4AudioModel>(runtime, acfg_));
@@ -66,6 +88,9 @@ infinilm::runtime::Tensor Gemma4Model::forward(
     infinilm::global_state::ForwardContext &forward_context) const {
     if (!input.pixel_values.has_value() || input.pixel_values->empty()) {
         return language_model_->forward(input, forward_context);
+    }
+    if (pp_size_ > 1) {
+        throw std::runtime_error("Gemma4 multimodal inference is not supported with pipeline parallelism");
     }
     if (!input.input_ids.has_value() || !input.position_ids.has_value()
         || !input.tgt_sizes.has_value() || !input.image_grid_thw.has_value()
@@ -131,6 +156,42 @@ infinilm::runtime::Tensor Gemma4Model::forward(
     auto inputs_embeds = language_model_->scale_inputs_embeds(
         runtime, language_model_->embed_tokens_unscaled(runtime, llm_input_ids));
 
+    const char *batch = spans.size() > 1 ? std::getenv("INFINILM_GEMMA4_VISION_BATCH") : nullptr;
+    using DeviceType = infinilm::runtime::Device::Type;
+    const auto device = runtime.device().type();
+    const bool pair_images = batch && std::strcmp(batch, "1") == 0
+                          && (device == DeviceType::kMetax || device == DeviceType::kMars || device == DeviceType::kNvidia)
+                          && vcfg_.dtype == infinilm::runtime::DataType::kBFloat16
+                          && vcfg_.num_attention_heads > 0
+                          && vcfg_.num_attention_heads == vcfg_.num_key_value_heads;
+    auto can_pair = [&](size_t i) {
+        const auto &a = spans[i];
+        const auto &b = spans[i + 1];
+        if (b.modality != 1 || a.d1 != b.d1 || a.d2 != b.d2 || a.end > b.start
+            || a.end - a.start != b.end - b.start
+            || a.d1 == 0 || a.d2 == 0 || a.d1 > 1024 || a.d2 > 1024) {
+            return false;
+        }
+        const size_t patches = a.d1 * a.d2;
+        // Limit the score allocation to 512 MiB even for high resolutions.
+        constexpr size_t max_scores = (512ULL << 20) / sizeof(uint16_t);
+        if (patches > max_scores / 2 / vcfg_.num_attention_heads / patches) {
+            return false;
+        }
+        for (size_t j = i; j <= i + 1; ++j) {
+            const auto &pixels = mm_tensors[j];
+            const auto &positions = mm_positions[j];
+            if (!pixels || !positions || pixels->ndim() != 2 || pixels->size(0) != patches || pixels->size(1) != 3 * vcfg_.patch_size * vcfg_.patch_size
+                || positions->ndim() != 2 || positions->size(0) != patches || positions->size(1) != 2
+                || pixels->dtype() != vcfg_.dtype || positions->dtype() != infinilm::runtime::DataType::kInt64
+                || pixels->device() != runtime.device() || positions->device() != runtime.device()
+                || !pixels->is_contiguous() || !positions->is_contiguous()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     std::vector<std::pair<size_t, size_t>> vision_spans;
     for (size_t i = 0; i < spans.size(); ++i) {
         const auto &s = spans[i];
@@ -139,18 +200,27 @@ infinilm::runtime::Tensor Gemma4Model::forward(
             if (!vision_tower_ || !embed_vision_) {
                 throw std::runtime_error("Gemma4 image input received but vision_config is disabled");
             }
-            auto vis_hidden = vision_tower_->forward(runtime, mm_tensors[i], mm_positions[i], s.d1, s.d2);
-            auto vis_emb = embed_vision_->forward(runtime, vis_hidden);
-            if (vis_emb->size(0) != span_len) {
+            const bool paired = pair_images && i + 1 < spans.size() && can_pair(i);
+            const size_t count = paired ? 2 : 1;
+            auto vis_hidden = paired ? vision_tower_->forward(runtime, pack_image_pair(runtime, mm_tensors, i),
+                                                              pack_image_pair(runtime, mm_positions, i), s.d1, s.d2, count)
+                                     : vision_tower_->forward(runtime, mm_tensors[i], mm_positions[i], s.d1, s.d2);
+            if (vis_hidden->size(0) != count * span_len) {
                 throw std::runtime_error("Gemma4 image feature length does not match image token span");
             }
-            auto dst = inputs_embeds->narrow({{1, s.start, span_len}});
-            infinilm::execution::submit<infini::ops::Copy>(
-                runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
-                vis_emb->view({1, span_len, cfg_.hidden_size}), false, dst);
-            if (cfg_.use_bidirectional_attention == "vision") {
-                vision_spans.emplace_back(s.start, s.end);
+            for (size_t slot = 0; slot < count; ++slot) {
+                const auto &span = spans[i + slot];
+                auto features = paired ? vis_hidden->narrow({{0, slot * span_len, span_len}}) : vis_hidden;
+                auto src = embed_vision_->forward(runtime, features);
+                auto dst = inputs_embeds->narrow({{1, span.start, span_len}});
+                infinilm::execution::submit<infini::ops::Copy>(
+                    runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                    src->view({1, span_len, cfg_.hidden_size}), false, dst);
+                if (cfg_.use_bidirectional_attention == "vision") {
+                    vision_spans.emplace_back(span.start, span.end);
+                }
             }
+            i += count - 1;
         } else if (s.modality == 2) {
             if (!audio_tower_ || !embed_audio_) {
                 throw std::runtime_error("Gemma4 audio input received but audio_config is disabled");
@@ -185,7 +255,7 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     std::shared_ptr<infinilm::config::ModelConfig> model_config,
     const infinilm::engine::distributed::RankInfo &rank,
     infinilm::backends::AttentionBackend attention_backend,
-    const infinilm::layers::moe::EPConfig &) {
+    const infinilm::layers::moe::EPConfig &ep) {
     models::validate_runtime_construction(model_config, runtime, rank);
     model_config_ = model_config;
     cfg_ = parse_gemma4_text_config(*model_config);
@@ -193,12 +263,14 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     acfg_ = parse_gemma4_audio_config(*model_config);
     tp_rank_ = rank.tp_rank;
     tp_size_ = rank.tp_size;
+    pp_stage_ = rank.pp_stage;
+    pp_size_ = rank.pp_size;
     tp_comm_ = rank.comm;
 
     model_ = this->bind_child(
         "model",
-        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend));
-    if (!cfg_.tie_word_embeddings) {
+        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend, ep));
+    if (!cfg_.tie_word_embeddings && (pp_size_ == 1 || pp_stage_ + 1 == pp_size_)) {
         lm_head_ = this->bind_child(
             "lm_head",
             std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
@@ -226,6 +298,9 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
     infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
     auto hidden_states = model_->forward(input, forward_context);
+    if (pp_size_ > 1 && pp_stage_ + 1 != pp_size_) {
+        return {infinilm::runtime::Tensor{}, hidden_states};
+    }
 
     auto lm_head_input = hidden_states;
     if (!input.sample_all_positions && input.input_offsets.has_value()) {
@@ -298,6 +373,21 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
     return {logits, hidden_states};
 }
 
+std::vector<size_t> Gemma4ForConditionalGeneration::single_row_decode_layout() const {
+    using Device = infinilm::runtime::Device;
+    const auto device = model_->embed_tokens_weight()->device().type();
+    if ((device != Device::Type::kMars && device != Device::Type::kMetax)
+        || cfg_.dtype != infinilm::runtime::DataType::kBFloat16
+        || cfg_.enable_moe_block || tp_size_ != 1 || pp_size_ != 1) {
+        return {};
+    }
+    std::vector<size_t> dims(cfg_.num_hidden_layers, 0);
+    for (size_t i = 0; i < cfg_.first_kv_shared_layer_idx; ++i) {
+        dims[i] = cfg_.layer_head_dim(i);
+    }
+    return dims;
+}
+
 void Gemma4ForConditionalGeneration::reset_cache(
     const infinilm::cache::CacheConfig *cache_config,
     infinilm::global_state::ForwardContext &forward_context,
@@ -313,19 +403,23 @@ void Gemma4ForConditionalGeneration::reset_cache(
     }
     auto &runtime = forward_context.require_runtime();
     infinilm::cache::validate_cache_runtime(runtime, rank);
-    cache_config_ = cache_config->unique_copy();
-
     const auto *static_cfg = dynamic_cast<const infinilm::cache::StaticKVCacheConfig *>(cache_config);
     if (nullptr == static_cfg) {
         throw std::runtime_error("Gemma4 reset_cache requires StaticKVCacheConfig");
     }
 
     const auto kv_cache_dtype = model_config_->get_kv_cache_dtype();
+    if (kv_cache_dtype != cfg_.dtype) {
+        throw std::invalid_argument("Gemma4 requires the KV cache to use the model dtype.");
+    }
+    cache_config_ = cache_config->unique_copy();
     auto &kv_cache_vec = forward_context.kv_cache_vec;
     kv_cache_vec.clear();
     kv_cache_vec.resize(cfg_.num_hidden_layers);
 
-    for (size_t i = 0; i < cfg_.first_kv_shared_layer_idx; ++i) {
+    const size_t local_begin = pp_size_ > 1 ? model_->local_layer_begin() : 0;
+    const size_t local_end = pp_size_ > 1 ? model_->local_layer_end() : cfg_.first_kv_shared_layer_idx;
+    for (size_t i = local_begin; i < local_end && i < cfg_.first_kv_shared_layer_idx; ++i) {
         const size_t head_dim = cfg_.layer_head_dim(i);
         const size_t kv_heads = cfg_.layer_num_kv_heads(i);
         kv_cache_vec[i] = infinilm::cache::StaticKVCache::create_layer_kv_cache(

@@ -13,7 +13,7 @@ namespace infinilm::models::gemma4 {
 
 /// Linear projection with optional learned activation clipping bounds
 /// (`transformers.models.gemma4.modeling_gemma4.Gemma4ClippableLinear`), executed
-/// entirely on the target device via native Add/Mul/Relu ops.
+/// entirely on the target device via the native `Clip` operator.
 class Gemma4ClippableLinear : public infinilm::weights::ModelWeights {
 public:
     Gemma4ClippableLinear(infinilm::runtime::Runtime &runtime,
@@ -22,29 +22,17 @@ public:
                           bool use_clipped_linears,
                           infinilm::runtime::DataType dtype);
 
-    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
-
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
 private:
     bool use_clipped_linears_{false};
-    infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> linear_;
 
     infinilm::weights::Weight input_min_;
     infinilm::weights::Weight input_max_;
     infinilm::weights::Weight output_min_;
     infinilm::weights::Weight output_max_;
-
-    bool has_in_min_{false};
-    bool has_in_max_{false};
-    bool has_out_min_{false};
-    bool has_out_max_{false};
-    infinilm::runtime::Tensor in_min_t_;
-    infinilm::runtime::Tensor neg_in_max_t_;
-    infinilm::runtime::Tensor out_min_t_;
-    infinilm::runtime::Tensor neg_out_max_t_;
 };
 
 /// Parameter-free RMSNorm followed by linear projection into text hidden space
@@ -109,11 +97,19 @@ class Gemma4VisionAttention : public infinilm::weights::ModelWeights {
 public:
     Gemma4VisionAttention(infinilm::runtime::Runtime &runtime, const Gemma4VisionConfigData &cfg);
 
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (qkv_proj_) {
+            result.push_back(qkv_proj_);
+        }
+        return result;
+    }
+
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const Gemma4VisionRotaryCache &rope_cache,
                                       const infinilm::runtime::Tensor &pos_x,
-                                      const infinilm::runtime::Tensor &pos_y) const;
+                                      const infinilm::runtime::Tensor &pos_y, size_t image_count) const;
 
 private:
     size_t hidden_size_{0};
@@ -122,6 +118,7 @@ private:
     size_t num_kv_heads_{0};
     double rms_norm_eps_{1e-6};
 
+    std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
     std::shared_ptr<Gemma4ClippableLinear> q_proj_;
     std::shared_ptr<Gemma4ClippableLinear> k_proj_;
     std::shared_ptr<Gemma4ClippableLinear> v_proj_;
@@ -152,7 +149,7 @@ public:
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const Gemma4VisionRotaryCache &rope_cache,
                                       const infinilm::runtime::Tensor &pos_x,
-                                      const infinilm::runtime::Tensor &pos_y) const;
+                                      const infinilm::runtime::Tensor &pos_y, size_t image_count) const;
 
 private:
     std::shared_ptr<Gemma4VisionAttention> self_attn_;
@@ -170,7 +167,7 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &inputs_embeds,
                                       const infinilm::runtime::Tensor &pos_x,
-                                      const infinilm::runtime::Tensor &pos_y) const;
+                                      const infinilm::runtime::Tensor &pos_y, size_t image_count) const;
 
 private:
     std::vector<std::shared_ptr<Gemma4VisionEncoderLayer>> layers_;
@@ -189,7 +186,7 @@ public:
                                       const infinilm::runtime::Tensor &pixel_values,
                                       const infinilm::runtime::Tensor &image_position_ids,
                                       size_t patch_h,
-                                      size_t patch_w) const;
+                                      size_t patch_w, size_t image_count = 1) const;
 
 private:
     Gemma4VisionConfigData cfg_;

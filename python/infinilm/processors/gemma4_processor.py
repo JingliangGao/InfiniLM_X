@@ -15,11 +15,13 @@ class Gemma4Processor(BasicLLMProcessor):
         self.audio_features_dtype = None
         self.image_token_id = 258880
         self.audio_token_id = 258881
+        self.supports_audio = False
 
         config_path = os.path.join(model_dir_path, "config.json")
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
+            self.supports_audio = isinstance(cfg.get("audio_config"), dict)
             self.image_token_id = int(cfg.get("image_token_id", 258880))
             self.audio_token_id = int(cfg.get("audio_token_id", 258881))
             import torch
@@ -51,6 +53,19 @@ class Gemma4Processor(BasicLLMProcessor):
             self.tokenizer = AutoTokenizer.from_pretrained(
                 model_dir_path, trust_remote_code=True
             )
+        if getattr(self.processor, "image_processor", None) is not None:
+            # Select PIL only for images. Applying the backend option to the
+            # whole processor can break its other modalities.
+            from transformers.models.gemma4.image_processing_pil_gemma4 import (
+                Gemma4ImageProcessorPil,
+            )
+
+            if not isinstance(self.processor.image_processor, Gemma4ImageProcessorPil):
+                self.processor.image_processor = (
+                    Gemma4ImageProcessorPil.from_pretrained(
+                        model_dir_path, local_files_only=True
+                    )
+                )
         tok_img_id = getattr(self.tokenizer, "image_token_id", None)
         if tok_img_id is not None:
             self.image_token_id = int(tok_img_id)
@@ -144,6 +159,10 @@ class Gemma4Processor(BasicLLMProcessor):
         if not images and not videos and not audios:
             return self.tokenizer(
                 prompt, return_tensors=return_tensors, add_special_tokens=False
+            )
+        if audios and not self.supports_audio:
+            raise NotImplementedError(
+                "This Gemma 4 checkpoint does not support audio input."
             )
         if videos:
             raise NotImplementedError(

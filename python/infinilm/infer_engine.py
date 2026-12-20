@@ -273,6 +273,7 @@ class InferEngine(_infinilm.InferEngine):
         )
         self.use_cache = False
         self._logits_observer = None
+        self._execution_observer = None
 
         self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
         self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
@@ -513,6 +514,9 @@ class InferEngine(_infinilm.InferEngine):
                     nsa_owner_snapshot=nsa_owner_snapshot,
                 )
             )
+            execution_observer = getattr(self, "_execution_observer", None)
+            if execution_observer is not None:
+                execution_observer(output.execution_report)
             # Consume borrowed logits synchronously before another forward reuses the buffer.
             observer = getattr(self, "_logits_observer", None)
             if observer is not None:
@@ -536,6 +540,7 @@ class InferEngine(_infinilm.InferEngine):
         pixel_values=None,
         image_bound=None,
         tgt_sizes=None,
+        image_grid_thw=None,
         image_req_ids=None,
         visual_token_ranges=None,
         target_hidden_states=None,
@@ -563,6 +568,7 @@ class InferEngine(_infinilm.InferEngine):
                     pixel_values=pixel_values,
                     image_bound=image_bound,
                     tgt_sizes=tgt_sizes,
+                    image_grid_thw=image_grid_thw,
                     image_req_ids=image_req_ids,
                     visual_token_ranges=visual_token_ranges,
                     target_hidden_states=target_hidden_states,

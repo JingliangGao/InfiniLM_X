@@ -10,6 +10,7 @@ import pytest
 from infinilm.llm.llm import LLM, SamplingParams
 from infinilm.modeling_utils import _remap_gemma4
 
+DEVICE = os.environ.get("GEMMA4_DEVICE", "metax")
 DEFAULT_26B_DIR = "/data/models/gemma-4-26B-A4B-it"
 DEFAULT_MANIFEST = "/data/eval_gemma4/assets/media_manifest.json"
 
@@ -88,7 +89,7 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback():
 
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         max_batch_size=1,
         max_cache_len=4096,
@@ -141,14 +142,14 @@ def test_gemma4_26b_moe_text_vision_and_zero_cpu_fallback():
     finally:
         llm.close()
 
-    # Subprocess check guaranteeing zero operator-level CPU fallback on MetaX.
+    # Check the actual provider names in a separate process.
     env = os.environ.copy()
     env["INFINI_OPS_TRACE_CALLS"] = "1"
     probe = f"""
 import json
 from collections import Counter
 from infinilm.llm.llm import LLM, SamplingParams
-llm = LLM(model_path={str(model_dir)!r}, device="metax", cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
+llm = LLM(model_path={str(model_dir)!r}, device={DEVICE!r}, cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
 try:
     out = llm.chat(messages=[[{{"role": "user", "content": "1 + 1 ="}}]], sampling_params=SamplingParams(max_tokens=4, temperature=0.0, top_k=1), use_tqdm=False)
     print("PROBE_TEXT:", repr(out[0].outputs[0].text.strip()))
@@ -162,9 +163,60 @@ finally:
         text=True,
         check=True,
     )
-    devs = {
-        json.loads(line[len("[INFINI_OPS_TRACE_CALLS] ") :])["device_type"]
+    records = [
+        json.loads(line[len("[INFINI_OPS_TRACE_CALLS] ") :])
         for line in proc.stderr.splitlines()
         if line.startswith("[INFINI_OPS_TRACE_CALLS] ")
-    }
-    assert devs == {"metax"}, f"Unexpected execution devices for 26B-A4B MoE: {devs}"
+    ]
+    devs = {record["device_type"] for record in records}
+    assert devs == {DEVICE}, f"Unexpected execution devices for 26B-A4B MoE: {devs}"
+    names = {record["operator_name"] for record in records}
+    assert {"Cast", "RoutedExperts"} <= names
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("tokens", [1, 17])
+def test_gemma4_moe_tp_projection_pairing(tp_size, tokens):
+    import torch
+    import torch.nn.functional as F
+
+    # Compare a complete expert MLP with the sum of its rank-local outputs.
+    rng = torch.Generator().manual_seed(42)
+    e, h, width = 3, 16, 24
+    gu_key = "model.language_model.layers.0.experts.gate_up_proj"
+    down_key = "model.language_model.layers.0.experts.down_proj"
+    packed = torch.randn(e, 2 * width, h, generator=rng, dtype=torch.float64)
+    down = torch.randn(e, h, width, generator=rng, dtype=torch.float64)
+    x = torch.randn(e, tokens, h, generator=rng, dtype=torch.float64)
+    weights = {gu_key: packed, down_key: down}
+    assert _remap_gemma4(weights)[gu_key] is packed
+    mapped = _remap_gemma4(weights, tp_size=tp_size)
+    assert mapped[gu_key].shape == (e, 2, width, h)
+    assert mapped[gu_key].data_ptr() == packed.data_ptr()
+    assert mapped[down_key] is down
+
+    def project(gu, d):
+        gate, up = (x @ gu.transpose(-2, -1)).chunk(2, dim=-1)
+        return (F.gelu(gate, approximate="tanh") * up) @ d.transpose(-2, -1)
+
+    partials = [
+        project(gu.contiguous().flatten(1, 2), d)
+        for gu, d in zip(
+            mapped[gu_key].chunk(tp_size, dim=2),
+            mapped[down_key].chunk(tp_size, dim=2),
+        )
+    ]
+    torch.testing.assert_close(sum(partials), project(packed, down))
+
+
+def test_gemma4_moe_tp_native_checkpoint_view():
+    import numpy as np
+    from infinilm import _core
+
+    key = "model.language_model.layers.0.experts.gate_up_proj"
+    source = _core.from_numpy(np.arange(2 * 16 * 4, dtype=np.float32).reshape(2, 16, 4))
+    view = _remap_gemma4({key: source}, tp_size=2)[key]
+    assert tuple(view.shape) == (2, 2, 8, 4)
+    assert view.data_ptr() == source.data_ptr()
+    with pytest.raises(ValueError, match="TP=3"):
+        _remap_gemma4({key: source}, tp_size=3)

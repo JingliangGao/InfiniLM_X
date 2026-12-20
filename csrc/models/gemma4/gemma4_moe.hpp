@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../weights/weights.hpp"
@@ -21,7 +22,7 @@ struct Gemma4RouterOutput {
 };
 
 /// Gemma 4 top-k MoE router (`Gemma4TextRouter`), executing unscaled RMSNorm,
-/// learned routing projection, and native MetaX TopkSoftmax on GPU, with
+/// learned routing projection, and native TopkSoftmax, with
 /// `per_expert_scale` applied to selected expert weights.
 class Gemma4TextRouter : public infinilm::weights::ModelWeights {
 public:
@@ -30,7 +31,9 @@ public:
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
     Gemma4RouterOutput forward(infinilm::runtime::Runtime &runtime,
-                               const infinilm::runtime::Tensor &hidden_states_2d) const;
+                               const infinilm::runtime::Tensor &hidden_states_2d,
+                               const infinilm::runtime::Tensor &expert_weight,
+                               infinilm::runtime::Tensor &expert_input) const;
 
 private:
     size_t hidden_size_{0};
@@ -45,20 +48,24 @@ private:
     infinilm::weights::Weight per_expert_scale_;
 
     infinilm::runtime::Tensor norm_ones_;
-    infinilm::runtime::Tensor scaled_scale_;
     infinilm::runtime::Tensor per_expert_scale_f32_;
 };
 
 /// Gemma 4 routed expert bank (`Gemma4TextExperts`) backed by packed 3D weights
-/// (`gate_up_proj`, `down_proj`), executing all linear/activation/gather/reduce
-/// operations natively on MetaX GPU without operator-level CPU fallback.
+/// (`gate_up_proj`, `down_proj`), using native RoutedExperts on Mars and MetaX.
+/// CPU and NVIDIA retain the grouped reference path with host-side routing.
 class Gemma4TextExperts : public infinilm::weights::ModelWeights {
 public:
-    Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg);
+    Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg,
+                      const infinilm::engine::distributed::RankInfo &rank, const infinilm::runtime::Tensor &expert_map);
 
+    bool can_pair_decode(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input) const;
+
+    // With a local shared projection, also replace it with its global sum.
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states_2d,
-                                      const Gemma4RouterOutput &routing) const;
+                                      const Gemma4RouterOutput &routing,
+                                      infinilm::runtime::Tensor *shared_partial = nullptr) const;
 
 private:
     size_t num_experts_{0};
@@ -67,6 +74,8 @@ private:
     size_t top_k_experts_{0};
     infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
 
+    infinicclComm_t tp_comm_{nullptr};
+    infinilm::runtime::Tensor expert_map_;
     infinilm::weights::Weight gate_up_proj_;
     infinilm::weights::Weight down_proj_;
     infinilm::runtime::Tensor ones_k_;

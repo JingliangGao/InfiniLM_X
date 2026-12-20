@@ -19,24 +19,34 @@ void copyCpuStrided(std::byte *dst,
                     const Shape &shape,
                     const Strides &dst_strides,
                     const Strides &src_strides,
-                    size_t element_size,
-                    size_t dim = 0) {
-    if (dim == shape.size()) {
-        std::memmove(dst, src, element_size);
+                    size_t element_size) {
+    // A TP slice often has gaps between contiguous groups of rows. Coalesce
+    // the common dense suffix once, preserving the outer strides on both sides.
+    if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
         return;
     }
-
-    const auto byte_size = static_cast<std::ptrdiff_t>(element_size);
-    for (size_t index = 0; index < shape[dim]; ++index) {
-        copyCpuStrided(
-            dst + static_cast<std::ptrdiff_t>(index) * dst_strides[dim] * byte_size,
-            src + static_cast<std::ptrdiff_t>(index) * src_strides[dim] * byte_size,
-            shape,
-            dst_strides,
-            src_strides,
-            element_size,
-            dim + 1);
+    size_t outer_dims = shape.size();
+    size_t run = 1;
+    while (outer_dims > 0) {
+        const auto i = outer_dims - 1;
+        if (shape[i] != 1 && (dst_strides[i] != static_cast<Stride>(run) || src_strides[i] != static_cast<Stride>(run))) {
+            break;
+        }
+        run *= shape[i];
+        --outer_dims;
     }
+    const auto byte_size = static_cast<std::ptrdiff_t>(element_size);
+    const auto copy = [&](const auto &self, std::byte *out, const std::byte *in, size_t dim) -> void {
+        if (dim == outer_dims) {
+            std::memmove(out, in, run * element_size);
+            return;
+        }
+        for (size_t index = 0; index < shape[dim]; ++index) {
+            const auto offset = static_cast<std::ptrdiff_t>(index) * byte_size;
+            self(self, out + offset * dst_strides[dim], in + offset * src_strides[dim], dim + 1);
+        }
+    };
+    copy(copy, dst, src, 0);
 }
 
 } // namespace

@@ -8,6 +8,7 @@
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "gemma4_config.hpp"
+#include "gemma4_workspace.hpp"
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -33,12 +34,21 @@ public:
 
     size_t head_dim() const { return head_dim_; }
 
+    const infinilm::runtime::Tensor &cos_sin_cache() const { return cos_sin_cache_; }
+
 private:
     size_t head_dim_{0};
     size_t max_seq_len_{0};
     infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
     infinilm::runtime::Tensor cos_sin_cache_;
     std::decay_t<decltype(infini::ops::RotaryEmbedding::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rope_config_;
+};
+
+// Scoped to one model forward. Layers in each group see identical positions,
+// window size and image spans, including when running a single pipeline stage.
+struct Gemma4PrefillMasks {
+    infinilm::runtime::Tensor full;
+    infinilm::runtime::Tensor sliding;
 };
 
 class Gemma4Attention : public infinilm::weights::ModelWeights {
@@ -62,6 +72,7 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         const Gemma4RotaryCache &rope_cache,
         infinilm::global_state::ForwardContext &forward_context,
+        Gemma4PrefillMasks &masks,
         const std::vector<std::pair<size_t, size_t>> &vision_spans = {}) const;
 
     size_t layer_idx() const { return layer_idx_; }
@@ -94,6 +105,13 @@ private:
     std::decay_t<decltype(infini::ops::RmsNorm::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> rmsnorm_config_;
     std::decay_t<decltype(infini::ops::Copy::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> copy_config_;
     std::decay_t<decltype(infini::ops::Softmax::DefaultConfig(infinilm::runtime::Device::Type::kCpu))> softmax_config_;
+
+    // Decode-phase reusable scratch tensors (per layer, persistent across steps).
+    mutable DecodeScratchBuffer qkv_buf_;
+    mutable DecodeScratchBuffer q_out_buf_;
+    mutable DecodeScratchBuffer attn_weight_buf_;
+    mutable DecodeScratchBuffer attn_out_buf_;
+    mutable DecodeScratchBuffer o_proj_buf_;
 };
 
 } // namespace infinilm::models::gemma4

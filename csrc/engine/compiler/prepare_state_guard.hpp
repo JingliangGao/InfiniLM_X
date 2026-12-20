@@ -31,23 +31,33 @@ inline void require_no_recurrent_prepare_state(const global_state::ForwardContex
 
 // Return only the static warmup write locations, retaining their original storage.
 inline std::vector<infinilm::runtime::Tensor> static_prepare_views(
-    infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
+    infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context,
+    const std::vector<size_t> &head_dims = {}) {
     runtime.assertOwnerThread();
     detail::require_no_recurrent_prepare_state(context);
     if (context.kv_cache_vec.empty()) {
         throw std::invalid_argument("static prepare requires ordinary nonempty KV caches");
     }
-    for (const auto &cache : context.kv_cache_vec) {
-        if (!cache || cache->device() != runtime.device() || !cache->is_contiguous()
-            || cache->ndim() != 5 || cache->size(0) != 2 || cache->size(1) == 0
-            || cache->size(2) == 0 || cache->size(3) == 0 || cache->size(4) == 0) {
-            throw std::invalid_argument("static prepare requires ordinary nonempty KV caches");
-        }
+    if (!head_dims.empty() && head_dims.size() != context.kv_cache_vec.size()) {
+        throw std::invalid_argument("static prepare layout must describe every layer");
     }
     std::vector<infinilm::runtime::Tensor> views;
     views.reserve(context.kv_cache_vec.size());
-    for (const auto &cache : context.kv_cache_vec) {
+    for (size_t i = 0; i < context.kv_cache_vec.size(); ++i) {
+        const auto &cache = context.kv_cache_vec[i];
+        if (!head_dims.empty() && head_dims[i] == 0 && !cache) {
+            continue;
+        }
+        if (!cache || cache->device() != runtime.device() || !cache->is_contiguous()
+            || cache->ndim() != 5 || cache->size(0) != 2 || cache->size(1) == 0
+            || cache->size(2) == 0 || cache->size(3) == 0 || cache->size(4) == 0
+            || (!head_dims.empty() && cache->size(4) != head_dims[i])) {
+            throw std::invalid_argument("static prepare requires ordinary nonempty KV caches");
+        }
         views.push_back(cache->narrow({{3, 0, 1}}));
+    }
+    if (views.empty()) {
+        throw std::invalid_argument("static prepare requires an owning KV layer");
     }
     return views;
 }

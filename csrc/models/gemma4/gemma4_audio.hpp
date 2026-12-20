@@ -132,7 +132,7 @@ private:
 };
 
 /// Config-driven Gemma 4 Conformer Audio Encoder (`Gemma4AudioModel`), executing
-/// entirely on MetaX GPU via native Convolution, LayerNorm, Silu, Sigmoid, Gemm, Softmax ops.
+/// entirely on the selected GPU via native Convolution, LayerNorm, Silu, Sigmoid, Gemm, Softmax ops.
 class Gemma4AudioModel : public infinilm::weights::ModelWeights {
 public:
     Gemma4AudioModel(infinilm::runtime::Runtime &runtime, const Gemma4AudioConfigData &cfg);

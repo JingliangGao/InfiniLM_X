@@ -17,6 +17,8 @@ class NativeRunner:
         tp,
         cache_len,
         *,
+        graph=False,
+        expert_parallel=False,
         pre_transpose=False,
         weight_load_mode="async",
     ):
@@ -28,16 +30,28 @@ class NativeRunner:
             device=device,
             dtype="bfloat16",
             tensor_parallel_size=tp,
+            moe_ep_backend="local_allreduce" if expert_parallel else "disabled",
+            moe_ep_size=tp if expert_parallel else 1,
             max_batch_size=1,
             max_cache_len=cache_len,
             cache_type="static",
             attn_backend="default",
             pre_transpose=pre_transpose,
             weight_load_mode=weight_load_mode,
-            enable_graph=False,
+            enable_graph=graph,
             enable_prefix_caching=False,
         )
+        self.execution = {}
+        if graph:
+            self.llm.engine.model_runner.model_engine._execution_observer = (
+                self._record_step
+            )
         self.load_ms = (time.perf_counter() - start) * 1000
+
+    def _record_step(self, report):
+        mode = report["mode"]
+        entry = self.execution.setdefault(mode, {"steps": 0, "example": report})
+        entry["steps"] += 1
 
     @property
     def tokenizer(self):
@@ -148,8 +162,33 @@ def _last_logits(tensor):
     return last.to_numpy().reshape(-1).astype(np.float32, copy=False)
 
 
+def _rank_empty_kv(layer, keys, values):
+    # torch-mars cannot concatenate the 1-D empty sentinel with rank-4 KV.
+    # Give zero-length tensors the correct non-sequence dimensions. Leave
+    # populated caches and the normal Transformers update code untouched.
+    if (
+        layer.keys.shape == (0,)
+        and layer.values.shape == (0,)
+        and keys.ndim == values.ndim == 4
+    ):
+        layer.keys = keys.new_empty((*keys.shape[:-2], 0, keys.shape[-1]))
+        layer.values = values.new_empty((*values.shape[:-2], 0, values.shape[-1]))
+
+
+def _mars_dynamic_cache():
+    from transformers.cache_utils import DynamicLayer
+
+    initialize = DynamicLayer.lazy_initialization
+
+    def init(layer, key_states, value_states):
+        initialize(layer, key_states, value_states)
+        _rank_empty_kv(layer, key_states, value_states)
+
+    return patch.object(DynamicLayer, "lazy_initialization", init)
+
+
 class ReferenceRunner:
-    def __init__(self, model, device, device_map):
+    def __init__(self, model, device, device_map, *, mars_compat=False):
         import torch
         from transformers import AutoModelForImageTextToText, AutoProcessor
         from transformers.models.gemma4.image_processing_pil_gemma4 import (
@@ -158,6 +197,7 @@ class ReferenceRunner:
 
         start = time.perf_counter()
         self.torch = torch
+        self.mars_compat = mars_compat
         self.processor = AutoProcessor.from_pretrained(model, local_files_only=True)
         self.processor.image_processor = Gemma4ImageProcessorPil.from_pretrained(
             model, local_files_only=True
@@ -169,6 +209,12 @@ class ReferenceRunner:
             local_files_only=True,
             device_map=device_map,
         ).eval()
+        text_config = self.model.config.text_config
+        if mars_compat and getattr(text_config, "num_experts", 0):
+            # grouped_mm is unavailable on the Mars PyTorch build.
+            self.model.set_experts_implementation("eager")
+        self.experts = getattr(text_config, "_experts_implementation", None)
+        self.use_cache = self.model.generation_config.use_cache
         if device_map is None:
             self.model.to(device)
         self.device = self.model.get_input_embeddings().weight.device
@@ -231,7 +277,9 @@ class ReferenceRunner:
             **media,
         ).to(device=self.device, dtype=self.torch.bfloat16)
         prefix = inputs["input_ids"][0].tolist()
-        with self.torch.inference_mode():
+        with self.torch.inference_mode(), ExitStack() as stack:
+            if self.mars_compat:
+                stack.enter_context(_mars_dynamic_cache())
             result = self.model.generate(
                 **inputs,
                 do_sample=False,

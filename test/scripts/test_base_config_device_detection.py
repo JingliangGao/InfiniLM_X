@@ -51,6 +51,7 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
             "ascend",
             "moore",
             "metax",
+            "mars",
             "hygon",
             "iluvatar",
             "nvidia",
@@ -110,7 +111,7 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
             config = self.config()
             self.assertEqual(self.device_string(config), "cpu")
         self.assertEqual(modules, ["infinilm._core"])
-        self.assertEqual(len(names), 7)
+        self.assertEqual(len(names), 8)
 
     def test_native_sdk_error_propagates(self):
         def fail(_device):
@@ -144,6 +145,21 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
                 with self.subTest(backend=backend):
                     config = self.config("--backend", backend, "--device", "nvidia")
                     self.assertEqual(self.device_string(config), "cuda")
+
+    def test_mars_explicit_and_reference_detection(self):
+        with patch.object(
+            importlib, "import_module", side_effect=AssertionError("import")
+        ):
+            self.assertEqual(
+                self.device_string(self.config("--device", "mars")), "mars"
+            )
+        with (
+            patch.object(BaseConfig, "_torch_device_available", return_value=False),
+            patch.dict(os.environ, {"HPCC_PATH": "/opt/hpcc"}, clear=True),
+        ):
+            self.assertEqual(
+                self.device_string(self.config("--backend", "torch")), "mars"
+            )
 
     def test_unknown_explicit_device_is_rejected(self):
         with patch.object(

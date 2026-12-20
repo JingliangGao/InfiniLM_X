@@ -1,20 +1,54 @@
 #include "gemma4_attention.hpp"
 
+#include "../../execution/optional_fusion.hpp"
+#include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "../models_registry.hpp"
+#include "gemma4_ops.hpp"
+#include "gemma4_precision.hpp"
+#include "gemma4_segmented_decode.hpp"
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <algorithm>
+#include <base/flash_attn_with_kvcache.h>
+#include <base/reshape_and_cache_flash.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace infinilm::models::gemma4 {
 namespace {
+
+// Static graph preparation validates a single physical cache row. Expose its
+// [1,H,S,D] storage as a strided [1,S,H,D] page without copying or rotating it.
+void submit_decode_kv(infinilm::runtime::Runtime &runtime,
+                      const infinilm::runtime::Tensor &key,
+                      const infinilm::runtime::Tensor &value,
+                      const infinilm::runtime::Tensor &slots,
+                      const infinilm::runtime::Tensor &k_cache,
+                      const infinilm::runtime::Tensor &v_cache) {
+    using infinilm::runtime::DataType;
+    if (!slots || slots->ndim() != 1 || slots->size(0) != 1
+        || slots->dtype() != DataType::kInt64 || !slots->is_contiguous()) {
+        throw std::invalid_argument("Gemma4 decode requires one contiguous int64 KV slot");
+    }
+    auto kc = k_cache->permute({0, 2, 1, 3});
+    auto vc = v_cache->permute({0, 2, 1, 3});
+    auto k = key->squeeze(1);
+    auto v = value->squeeze(1);
+    const auto config = infinilm::execution::paged_cache_checks::validate(runtime, kc, vc, k, v, slots);
+    // Same unused scale descriptors as StaticAttention in unquantized auto mode.
+    const infini::ops::Tensor scale{nullptr, {1}, DataType::kFloat32, runtime.device()};
+    infinilm::execution::submit<infini::ops::ReshapeAndCacheFlash>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, config.value(),
+        k, v, slots, scale, scale, std::string{"auto"}, kc, vc);
+    INFINILM_TRACE_OP(PagedCaching, kc);
+}
 
 size_t read_sequence_length(infinilm::runtime::Runtime &runtime,
                             const std::optional<size_t> &snapshot,
@@ -71,6 +105,17 @@ Gemma4RotaryCache::Gemma4RotaryCache(infinilm::runtime::Runtime &runtime,
     if (head_dim_ == 0 || head_dim_ % 2 != 0 || max_seq_len_ == 0) {
         throw std::invalid_argument("Gemma4RotaryCache requires positive even head_dim and positive max_seq_len");
     }
+#if defined(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX)
+    // The unfused path rounds both products like the fused cache writer.
+    using Type = infinilm::runtime::Device::Type;
+    const auto device = runtime.device().type();
+    if ((device == Type::kMars || device == Type::kMetax) && dtype_ == infinilm::runtime::DataType::kBFloat16) {
+        const auto indices = infini::ops::RotaryEmbedding::active_implementation_indices(device);
+        if (std::find(indices.begin(), indices.end(), INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX) != indices.end()) {
+            rope_config_.set_implementation_index(INFINI_OPS_ROTARY_EMBEDDING_EAGER_INDEX);
+        }
+    }
+#endif
     const size_t half_dim = head_dim_ / 2;
     std::vector<float> inv_freq(half_dim, 0.0f);
 
@@ -256,16 +301,19 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const Gemma4RotaryCache &rope_cache,
     infinilm::global_state::ForwardContext &forward_context,
+    Gemma4PrefillMasks &masks,
     const std::vector<std::pair<size_t, size_t>> &vision_spans) const {
     auto &runtime = forward_context.require_runtime();
     if (attention_backend_ != infinilm::backends::AttentionBackend::STATIC_ATTN) {
         throw std::runtime_error("Gemma4Attention currently supports STATIC_ATTN (--attn=default)");
     }
-    if (runtime.isGraphRecording()) {
-        throw std::runtime_error("Gemma4Attention does not support graph recording");
+    const bool recording = runtime.isGraphRecording();
+    const auto dev_type = runtime.device().type();
+    using DeviceType = infinilm::runtime::Device::Type;
+    const bool device_graph = dev_type == DeviceType::kMars || dev_type == DeviceType::kMetax;
+    if (!hidden_states || hidden_states->ndim() != 3) {
+        throw std::invalid_argument("Gemma4 attention requires [batch, sequence, hidden] input.");
     }
-
-    auto hidden_mut = hidden_states;
     const auto shape = hidden_states->shape();
     const size_t batch_size = shape[0];
     const size_t seq_len = shape[1];
@@ -275,29 +323,47 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     // Normalize position_ids to [batch_size, seq_len]
     infinilm::runtime::Tensor pos_2d = position_ids;
+    if (!position_ids || position_ids->device() != runtime.device()
+        || position_ids->dtype() != infinilm::runtime::DataType::kInt64
+        || position_ids->numel() != seq_len || seq_len == 0) {
+        throw std::invalid_argument("Gemma4 requires one int64 position per token on the model device.");
+    }
     const auto pos_shape = position_ids->shape();
     if (pos_shape.size() == 2) {
-        ASSERT_EQ(pos_shape[0], batch_size);
-        ASSERT_EQ(pos_shape[1], seq_len);
+        if (pos_shape[0] != batch_size || pos_shape[1] != seq_len) {
+            throw std::invalid_argument("Gemma4 position shape must match the input batch and sequence.");
+        }
         if (!position_ids->is_contiguous()) {
             pos_2d = position_ids->contiguous(runtime);
         }
     } else if (pos_shape.size() == 1) {
-        ASSERT_EQ(batch_size, 1);
-        ASSERT_EQ(pos_shape[0], seq_len);
         auto pos_contig = position_ids->is_contiguous() ? position_ids : position_ids->contiguous(runtime);
         pos_2d = pos_contig->view({1, seq_len});
     } else {
         throw std::runtime_error("Gemma4Attention: Unexpected position_ids shape");
     }
 
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kCpu) {
+        const auto *positions = reinterpret_cast<const int64_t *>(pos_2d->data());
+        const auto rows = rope_cache.cos_sin_cache()->size(0);
+        for (size_t i = 0; i < seq_len; ++i) {
+            if (positions[i] < 0 || static_cast<uint64_t>(positions[i]) >= rows) {
+                throw std::invalid_argument("Gemma4 position is outside the rotary embedding table.");
+            }
+        }
+    }
+
     // 1. Project Q / K / V (fused QKV when non-shared and !use_k_eq_v_)
+    auto hidden_mut = hidden_states;
+    const bool decode_single = (batch_size == 1 && seq_len == 1);
+    const size_t tokens = batch_size * seq_len;
     infinilm::runtime::Tensor q_raw;
     infinilm::runtime::Tensor k_raw;
     infinilm::runtime::Tensor v_raw;
     if (qkv_proj_) {
-        if (batch_size == 1 && seq_len == 1) {
-            auto qkv = qkv_proj_->forward(runtime, hidden_mut);
+        infinilm::runtime::Tensor qkv;
+        if (decode_single) {
+            qkv = linear_forward_reuse(*qkv_proj_, runtime, hidden_mut, qkv_buf_, true);
             auto flat = qkv->view({qkv->size(2)});
             const size_t q_out = num_heads_ * head_dim_;
             const size_t kv_out = num_kv_heads_ * head_dim_;
@@ -305,19 +371,21 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
             k_raw = flat->narrow({{0, q_out, kv_out}})->view({1, 1, kv_out});
             v_raw = flat->narrow({{0, q_out + kv_out, kv_out}})->view({1, 1, kv_out});
         } else {
-            std::tie(q_raw, k_raw, v_raw) = qkv_proj_->forward_split(runtime, hidden_mut);
+            qkv = qkv_proj_->forward(runtime, hidden_mut);
+            auto flat = qkv->is_contiguous() ? qkv : qkv->contiguous(runtime);
+            const size_t q_out = num_heads_ * head_dim_;
+            const size_t kv_out = num_kv_heads_ * head_dim_;
+            q_raw = flat->narrow({{2, 0, q_out}});
+            k_raw = flat->narrow({{2, q_out, kv_out}});
+            v_raw = flat->narrow({{2, q_out + kv_out, kv_out}});
         }
     } else {
-        q_raw = q_proj_->forward(runtime, hidden_mut);
+        q_raw = linear_forward_reuse(*q_proj_, runtime, hidden_mut, qkv_buf_, decode_single);
         if (!is_kv_shared_) {
             k_raw = k_proj_->forward(runtime, hidden_mut);
             v_raw = k_raw;
         }
     }
-
-    auto q = q_norm_->forward(runtime, q_raw->view({batch_size * seq_len, num_heads_, head_dim_}));
-    auto q_reshaped = q->view({batch_size, seq_len, num_heads_, head_dim_});
-    rope_cache.apply_inplace(runtime, q_reshaped, pos_2d);
 
     // 2. Locate KV cache for kv_source_layer_idx_
     const auto &attn_meta = forward_context.attn_metadata;
@@ -327,6 +395,11 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         runtime, attn_meta.first_total_sequence_length, attn_meta.total_sequence_lengths);
 
     auto kv_cache = forward_context.kv_cache_vec.at(kv_source_layer_idx_);
+    if (!kv_cache || kv_cache->ndim() != 5 || kv_cache->size(0) != 2
+        || kv_cache->size(2) != num_kv_heads_ || kv_cache->size(4) != head_dim_
+        || kv_cache->dtype() != q_raw->dtype() || kv_cache->device() != runtime.device()) {
+        throw std::invalid_argument("Gemma4 KV cache layout, dtype or device does not match the attention layer.");
+    }
     const auto &prefill = attn_meta.static_prefill_host;
     const auto &decode = attn_meta.static_decode_host;
     size_t physical_row = 0;
@@ -337,38 +410,128 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     } else if (kv_cache->size(1) != 1) {
         throw std::invalid_argument("Gemma4Attention needs a validated row for a multi-row static cache");
     }
+    const size_t capacity = kv_cache->size(3);
+    if (physical_row >= kv_cache->size(1) || cache_pos > capacity
+        || seq_len > capacity - cache_pos || total_seq_len != cache_pos + seq_len) {
+        throw std::invalid_argument("Gemma4 KV cache row or sequence range is invalid.");
+    }
     auto cache_view = kv_cache->narrow({{1, physical_row, 1}});
     auto k_cache_layer = cache_view->narrow({{0, 0, 1}})->squeeze(0); // [B, H_kv, max_len, head_dim]
     auto v_cache_layer = cache_view->narrow({{0, 1, 1}})->squeeze(0);
 
-    // 3. For non-shared layers: compute K, V, norms, RoPE on K, and write to KV cache
-    if (!is_kv_shared_) {
-        auto k_normed = k_norm_->forward(
-            runtime, k_raw->view({batch_size * seq_len, num_kv_heads_, head_dim_}));
-        auto k_reshaped = k_normed->view({batch_size, seq_len, num_kv_heads_, head_dim_});
-        rope_cache.apply_inplace(runtime, k_reshaped, pos_2d);
+    const bool graph_decode = device_graph && (recording || attn_meta.static_decode_recordable)
+                           && decode_single && kv_cache->size(1) == 1 && vision_spans.empty()
+                           && q_raw->dtype() == infinilm::runtime::DataType::kBFloat16;
+    if (recording && (!graph_decode || !attn_meta.replay_past_length)) {
+        throw std::invalid_argument("Gemma4 graph requires single-row BF16 decode metadata on Mars or MetaX.");
+    }
+    const bool slot_writer = graph_decode
+                          && !infini::ops::ReshapeAndCacheFlash::active_implementation_indices(dev_type).empty();
+    infinilm::runtime::Tensor q_reshaped;
+    infinilm::runtime::Tensor pending_key, pending_value;
+// Older experimental providers placed writable caches before the attributes
+// and omitted release-mode bounds checks. Retain the standard path for them.
+#if defined(INFINI_OPS_FUSED_QKV_NORM_ROPE_CACHE_OUTPUTS_LAST)
+    // The direct cache offset is a host scalar. Captured decode must always
+    // use the slot-aware writer, whose destination changes on every replay.
+    const bool device_qkv = !graph_decode && !recording && !is_kv_shared_ && !use_k_eq_v_
+                         && decode_single && device_decode_fusions(dev_type, tokens)
+                         && pos_2d->dtype() == infinilm::runtime::DataType::kInt64
+                         && q_raw->dtype() == infinilm::runtime::DataType::kBFloat16
+                         && !infini::ops::FusedQkvNormRopeCache::active_implementation_indices(dev_type).empty();
+    if (device_qkv || infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedQkvNormRopeCache>(dev_type)) {
+        auto q_flat = q_raw->view({tokens, num_heads_, head_dim_});
+        const auto q_out_shape = infinilm::runtime::Shape{tokens, num_heads_, head_dim_};
+        auto q_out = decode_single
+                       ? q_out_buf_.view(runtime, q_out_shape, q_raw->dtype())
+                       : infinilm::runtime::Tensor::empty(runtime, q_out_shape, q_raw->dtype());
+        auto pos_flat = pos_2d->view({tokens});
+        std::optional<infinilm::runtime::Tensor> k_opt, k_weight, v_opt;
+        std::optional<infinilm::runtime::Tensor> k_cache_opt, v_cache_opt;
+        if (!is_kv_shared_) {
+            k_opt = k_raw->view({tokens, num_kv_heads_, head_dim_});
+            k_weight = k_norm_->weight();
+            v_opt = v_raw->view({tokens, num_kv_heads_, head_dim_});
+            k_cache_opt = k_cache_layer->squeeze(0);
+            v_cache_opt = v_cache_layer->squeeze(0);
+        }
+        infinilm::execution::submit<infini::ops::FusedQkvNormRopeCache>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::FusedQkvNormRopeCache::DefaultConfig(dev_type),
+            q_flat, q_norm_->weight(), k_opt, k_weight, v_opt,
+            rope_cache.cos_sin_cache(), pos_flat,
+            static_cast<float>(rms_norm_eps_), static_cast<int64_t>(cache_pos),
+            k_cache_opt, v_cache_opt, q_out);
+        INFINILM_TRACE_OP(FusedQkvNormRopeCache, q_out);
+        q_reshaped = q_out->view({batch_size, seq_len, num_heads_, head_dim_});
+    } else
+#endif
+    {
+        auto q = q_norm_->forward(runtime, q_raw->view({tokens, num_heads_, head_dim_}));
+        q_reshaped = q->view({batch_size, seq_len, num_heads_, head_dim_});
+        rope_cache.apply_inplace(runtime, q_reshaped, pos_2d);
+        if (!is_kv_shared_) {
+            auto k_normed = k_norm_->forward(
+                runtime, k_raw->view({tokens, num_kv_heads_, head_dim_}));
+            auto k_reshaped = k_normed->view({batch_size, seq_len, num_kv_heads_, head_dim_});
+            rope_cache.apply_inplace(runtime, k_reshaped, pos_2d);
+            auto v_flat = v_raw->view({tokens, num_kv_heads_, head_dim_});
+            auto v_normed_flat = infinilm::runtime::Tensor::empty(runtime, v_flat->shape(), v_flat->dtype());
+            infinilm::execution::submit<infini::ops::RmsNorm>(
+                runtime, rmsnorm_config_, v_flat, v_norm_ones_,
+                static_cast<float>(rms_norm_eps_), v_normed_flat);
+            INFINILM_TRACE_OP(RMSNorm, v_normed_flat);
+            auto v_reshaped = v_normed_flat->view({batch_size, seq_len, num_kv_heads_, head_dim_});
+            if (slot_writer) {
+                if (!attn_meta.slot_mapping) {
+                    throw std::invalid_argument("Gemma4 graph decode needs a physical KV slot.");
+                }
+                submit_decode_kv(runtime, k_reshaped, v_reshaped, *attn_meta.slot_mapping, k_cache_layer, v_cache_layer);
+            } else {
+                auto key = k_reshaped->permute({0, 2, 1, 3});
+                auto value = v_reshaped->permute({0, 2, 1, 3});
+                if (recording) {
+                    // The segmented path writes at the validated replay cursor, never at the captured slot.
+                    pending_key = key;
+                    pending_value = value;
+                } else {
+                    auto k_dst = k_cache_layer->narrow({{2, cache_pos, seq_len}});
+                    auto v_dst = v_cache_layer->narrow({{2, cache_pos, seq_len}});
+                    infinilm::execution::submit<infini::ops::Copy>(runtime, copy_config_, key, false, k_dst);
+                    infinilm::execution::submit<infini::ops::Copy>(runtime, copy_config_, value, false, v_dst);
+                }
+            }
+        }
+    }
 
-        auto v_flat = v_raw->view({batch_size * seq_len, num_kv_heads_, head_dim_});
-        auto v_normed_flat = infinilm::runtime::Tensor::empty(runtime, v_flat->shape(), v_flat->dtype());
-        infinilm::execution::submit<infini::ops::RmsNorm>(
-            runtime,
-            rmsnorm_config_,
-            v_flat, v_norm_ones_, static_cast<float>(rms_norm_eps_), v_normed_flat);
-        INFINILM_TRACE_OP(RMSNorm, v_normed_flat);
-        auto v_reshaped = v_normed_flat->view({batch_size, seq_len, num_kv_heads_, head_dim_});
+    // The slot writer is restricted to single-row BF16 graph decode on Mars and MetaX.
+    // Only read the cache here after the device write. Pending KV uses segmented replay.
+    if (slot_writer && (head_dim_ == 256 || head_dim_ == 512) && attn_meta.total_sequence_lengths) {
+        constexpr size_t static_decode = 1;
+        const auto indices = infini::ops::FlashAttnWithKvcache::active_implementation_indices(runtime.device().type());
+        if (std::find(indices.begin(), indices.end(), static_decode) != indices.end()) {
+            auto output = infinilm::runtime::Tensor::empty(runtime, q_reshaped->shape(), q_reshaped->dtype());
+            infini::ops::Config cfg;
+            cfg.set_implementation_index(static_decode);
+            const std::optional<infinilm::runtime::Tensor> none;
+            // FlashAttention counts positions to the left, excluding the current token.
+            const int64_t left = is_sliding_ && sliding_window_ ? static_cast<int64_t>(sliding_window_) - 1 : -1;
+            infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly, cfg, q_reshaped,
+                k_cache_layer->permute({0, 2, 1, 3}), v_cache_layer->permute({0, 2, 1, 3}),
+                none, none, none, none, attn_meta.total_sequence_lengths, none, none, none, none,
+                std::optional<double>{1.0}, true, std::vector<int64_t>{left, -1}, 0.0, true,
+                int64_t{0}, false, output, none);
+            auto flat = output->view({1, 1, num_heads_ * head_dim_});
+            return o_proj_->forward(runtime, flat);
+        }
+    }
 
-        auto k_to_cache = k_reshaped->permute({0, 2, 1, 3});
-        auto v_to_cache = v_reshaped->permute({0, 2, 1, 3});
-        ASSERT(cache_pos + seq_len <= k_cache_layer->size(2));
-        auto k_dst = k_cache_layer->narrow({{2, cache_pos, seq_len}});
-        auto v_dst = v_cache_layer->narrow({{2, cache_pos, seq_len}});
-
-        infinilm::execution::submit<infini::ops::Copy>(
-            runtime, copy_config_,
-            k_to_cache, false, k_dst);
-        infinilm::execution::submit<infini::ops::Copy>(
-            runtime, copy_config_,
-            v_to_cache, false, v_dst);
+    if (recording) {
+        auto flat = record_segmented_decode(
+            runtime, attn_meta.replay_past_length, q_reshaped, k_cache_layer, v_cache_layer,
+            pending_key, pending_value, is_sliding_ ? sliding_window_ : 0, gemm_config_);
+        return o_proj_->forward(runtime, flat);
     }
 
     // 4. Slice active KV window
@@ -382,6 +545,23 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto k_active = k_cache_layer->narrow({{2, kv_start, kv_len}});
     auto v_active = v_cache_layer->narrow({{2, kv_start, kv_len}});
 
+#if defined(INFINI_OPS_BASE_FUSED_DECODE_ATTENTION_H_)
+    if (decode_single && kv_len <= 4096
+        && infinilm::execution::has_cpu_or_cuda_fusion<infini::ops::FusedDecodeAttention>(dev_type)) {
+        auto q_2d = q_reshaped->view({num_heads_, head_dim_});
+        auto k_3d = k_active->squeeze(0);
+        auto v_3d = v_active->squeeze(0);
+        auto attn_out_2d = attn_out_buf_.view(runtime, {num_heads_, head_dim_}, q_2d->dtype());
+        infinilm::execution::submit<infini::ops::FusedDecodeAttention>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::FusedDecodeAttention::DefaultConfig(dev_type),
+            q_2d, k_3d, v_3d, 1.0f, attn_out_2d);
+        INFINILM_TRACE_OP(FusedDecodeAttention, attn_out_2d);
+        auto out_reshaped = attn_out_2d->view({batch_size, 1, num_heads_ * head_dim_});
+        return linear_forward_reuse(*o_proj_, runtime, out_reshaped, o_proj_buf_, true);
+    }
+
+#endif
     // 5. QK^T with Gemma 4 scaling = 1.0f
     const size_t ngroup = num_heads_ / num_kv_heads_;
     // Zero-copy view for single-token decode (seq_len == 1): [B, 1, H, D] has identical layout to [B, H, 1, D]
@@ -394,11 +574,23 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto V = (batch_size == 1)
                ? v_active->squeeze(0)
                : v_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
+    // HF repeat_kv broadcasts a single KV head. Keep the same batched
+    // matrix shapes for reduced-precision NVIDIA prefill so BLAS does not
+    // choose a different reduction by flattening heads into the token axis.
+    if (seq_len > 1 && batch_size == 1 && num_kv_heads_ == 1 && num_heads_ > 1
+        && dev_type == infinilm::runtime::Device::Type::kNvidia
+        && Q->dtype() != infinilm::runtime::DataType::kFloat32) {
+        Q = Q->view({num_heads_, seq_len, head_dim_});
+        K_3d = K_3d->as_strided({num_heads_, kv_len, head_dim_}, {0, K_3d->stride(1), K_3d->stride(2)});
+        V = V->as_strided({num_heads_, kv_len, head_dim_}, {0, V->stride(1), V->stride(2)});
+    }
     auto K_T = K_3d->permute({0, 2, 1});
 
     auto attn_shape = Q->shape();
     attn_shape.back() = kv_len;
-    auto attn_weight = infinilm::runtime::Tensor::empty(runtime, attn_shape, Q->dtype());
+    auto attn_weight = decode_single
+                         ? attn_weight_buf_.view(runtime, attn_shape, Q->dtype())
+                         : infinilm::runtime::Tensor::empty(runtime, attn_shape, Q->dtype());
 
     // CRITICAL: Gemma4TextAttention uses self.scaling = 1.0 (because Q and K are RMSNorm'd).
     infinilm::execution::submit<infini::ops::Gemm>(
@@ -410,7 +602,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     // 6. Causal + optional sliding-window mask + Softmax
     auto attn_softmax = attn_weight->view({batch_size * num_heads_, seq_len, kv_len});
-    const auto dev_type = runtime.device().type();
     constexpr auto dev_policy = infinilm::execution::RecordingPolicy::DeviceOnly;
     if (seq_len > 1) {
         if (seq_len > kv_len) {
@@ -420,48 +611,25 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         const auto cols = static_cast<int64_t>(kv_len);
         const int64_t diag_hi = cols - rows;
 
-        auto mask = infinilm::runtime::Tensor::empty(runtime, {seq_len, kv_len}, attn_softmax->dtype());
-        infinilm::execution::submit<infini::ops::Fill>(
-            runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-            mask, -std::numeric_limits<double>::infinity(), mask);
-        infinilm::execution::submit<infini::ops::Triu>(
-            runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
-            mask, diag_hi + 1, mask);
-
-        if (!is_sliding_ || vision_spans.empty()) {
-            infinilm::execution::submit<infini::ops::Tril>(
-                runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
-                attn_softmax, diag_hi, attn_softmax);
-            infinilm::execution::submit<infini::ops::Add>(
-                runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                attn_softmax, mask, attn_softmax);
-
-            if (is_sliding_ && sliding_window_ > 0) {
-                const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
-                if (diag_low >= -rows + 1) {
-                    infinilm::execution::submit<infini::ops::Triu>(
-                        runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
-                        attn_softmax, diag_low + 1, attn_softmax);
-                    infinilm::execution::submit<infini::ops::Fill>(
-                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-                        mask, -std::numeric_limits<double>::infinity(), mask);
-                    infinilm::execution::submit<infini::ops::Tril>(
-                        runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
-                        mask, diag_low, mask);
-                    infinilm::execution::submit<infini::ops::Add>(
-                        runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                        attn_softmax, mask, attn_softmax);
-                }
-            }
-        } else {
+        auto &mask = is_sliding_ ? masks.sliding : masks.full;
+        if (!mask) {
+            mask = infinilm::runtime::Tensor::empty(runtime, {seq_len, kv_len}, attn_softmax->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                mask, -std::numeric_limits<double>::infinity(), mask);
+            infinilm::execution::submit<infini::ops::Triu>(
+                runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
+                mask, diag_hi + 1, mask);
             // Apply the vision overlay before intersecting it with the sliding window.
-            for (const auto &span : vision_spans) {
-                if (span.second > span.first && span.second <= seq_len && cache_pos + span.second <= kv_len) {
-                    const size_t span_len = span.second - span.first;
-                    auto sub_mask = mask->narrow({{0, span.first, span_len}, {1, cache_pos + span.first, span_len}});
-                    infinilm::execution::submit<infini::ops::Fill>(
-                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-                        sub_mask, 0.0, sub_mask);
+            if (is_sliding_) {
+                for (const auto &span : vision_spans) {
+                    if (span.second > span.first && span.second <= seq_len) {
+                        const size_t span_len = span.second - span.first;
+                        auto sub_mask = mask->narrow({{0, span.first, span_len}, {1, cache_pos + span.first, span_len}});
+                        infinilm::execution::submit<infini::ops::Fill>(
+                            runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                            sub_mask, 0.0, sub_mask);
+                    }
                 }
             }
             if (is_sliding_ && sliding_window_ > 0) {
@@ -479,20 +647,20 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
                         mask, win_mask, mask);
                 }
             }
-            infinilm::execution::submit<infini::ops::Add>(
-                runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                attn_softmax, mask, attn_softmax);
         }
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
+            attn_softmax, mask, attn_softmax);
     }
-    infinilm::execution::submit<infini::ops::Softmax>(
-        runtime, dev_policy, softmax_config_,
-        attn_softmax, int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_softmax);
+    attention_softmax(runtime, attn_softmax, softmax_config_);
     INFINILM_TRACE_OP(CausalSoftmax, attn_softmax);
 
     // 7. Attn * V + o_proj
     auto out_shape = attn_weight->shape();
     out_shape.back() = head_dim_;
-    auto attn_out = infinilm::runtime::Tensor::empty(runtime, out_shape, attn_weight->dtype());
+    auto attn_out = decode_single
+                      ? attn_out_buf_.view(runtime, out_shape, attn_weight->dtype())
+                      : infinilm::runtime::Tensor::empty(runtime, out_shape, attn_weight->dtype());
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         gemm_config_, attn_weight, V,
@@ -506,6 +674,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
                                 ->permute({0, 2, 1, 3})
                                 ->contiguous(runtime)
                                 ->view({batch_size, seq_len, num_heads_ * head_dim_});
+    if (decode_single) {
+        return linear_forward_reuse(*o_proj_, runtime, out_reshaped, o_proj_buf_, true);
+    }
     return o_proj_->forward(runtime, out_reshaped);
 }
 

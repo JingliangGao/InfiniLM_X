@@ -38,6 +38,12 @@ if is_mode("release") then
     set_optimize("fastest")
 end
 
+option("ascend-nz")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Use FRACTAL_NZ with an Ascend toolkit and an NZ-enabled InfiniOps SDK")
+option_end()
+
 option("cxx11-abi")
     set_default(nil)
     set_showmenu(true)
@@ -75,6 +81,11 @@ end
 if os.isdir(ASCEND_ROOT .. "/include") then
     add_includedirs(ASCEND_ROOT .. "/include")
     add_linkdirs(ASCEND_ROOT .. "/lib64")
+    if has_config("ascend-nz") then
+        add_defines("INFINILM_ENABLE_ASCEND_NZ")
+    end
+elseif has_config("ascend-nz") then
+    raise("--ascend-nz requires Ascend toolkit headers")
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
@@ -167,7 +178,7 @@ target("test_rank_barrier")
     end
 target_end()
 
-for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
+for _, name in ipairs({"operator_tuning", "tensor_empty_view", "gemma4_segmented_decode"}) do
     target("test_" .. name)
         set_default(false)
         set_kind("binary")
@@ -180,6 +191,18 @@ for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
         end
     target_end()
 end
+
+target("test_gemma4_expert_map")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_deps("infinilm_runtime")
+    add_includedirs("csrc")
+    add_files("test/native/gemma4_expert_map_test.cpp", "csrc/weights/weights.cpp", "csrc/layers/moe/ep/ep_config.cpp")
+    if is_plat("linux") then
+        add_syslinks("pthread")
+    end
+target_end()
 
 target("test_post_load_traversal")
     set_default(false)
@@ -200,6 +223,7 @@ target("test_post_load_traversal")
     add_files("csrc/config/model_config.cpp", "csrc/config/quant_config.cpp")
     add_files("csrc/layers/quantization/base_quantization.cpp", "csrc/layers/quantization/none_quantization.cpp")
     add_files("csrc/layers/quantization/awq.cpp", "csrc/layers/quantization/gptq.cpp")
+    add_files("csrc/layers/quantization/compressed_tensors.cpp")
     add_files("csrc/layers/quantization/w4_execution.cpp", "csrc/layers/quantization/w4_marlin_adapter.cpp")
     add_files("csrc/engine/distributed/communication_group.cpp",
               "csrc/engine/distributed/tcp_rendezvous.cpp",

@@ -67,6 +67,23 @@ def test_gemma4_remapper_registered():
     assert remapped_aud["model.audio_tower.output_proj.weight"] == "aud"
 
 
+def test_audio_checkpoint_reports_unavailable_processor(monkeypatch, tmp_path):
+    from infinilm.processors import gemma4_processor as module
+
+    def missing(*args, **kwargs):
+        raise OSError("no processor files")
+
+    (tmp_path / "config.json").write_text('{"audio_config": {}}')
+    monkeypatch.setattr(module.AutoProcessor, "from_pretrained", missing)
+    monkeypatch.setattr(
+        module.AutoTokenizer, "from_pretrained", lambda *a, **k: object()
+    )
+    proc = module.Gemma4Processor(str(tmp_path))
+    assert proc.supports_audio
+    with pytest.raises(RuntimeError, match="AutoProcessor"):
+        proc("Listen", audios=["clip.wav"])
+
+
 def test_gemma4_e2b_config_and_processor():
     model_dir = _e2b_model_dir()
     cfg_path = model_dir / "config.json"
@@ -83,6 +100,7 @@ def test_gemma4_e2b_config_and_processor():
     assert text_cfg["hidden_size_per_layer_input"] == 256
 
     proc = AutoInfinilmProcessor.from_pretrained(str(model_dir))
+    assert proc.supports_audio
     rendered = proc.apply_chat_template(
         [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
         add_generation_prompt=True,

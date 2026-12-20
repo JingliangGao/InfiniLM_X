@@ -20,17 +20,22 @@ public:
                 const Gemma4VisionConfigData &vcfg,
                 const Gemma4AudioConfigData &acfg,
                 const infinilm::engine::distributed::RankInfo &rank,
-                infinilm::backends::AttentionBackend attention_backend);
+                infinilm::backends::AttentionBackend attention_backend,
+                const infinilm::layers::moe::EPConfig &ep);
 
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
                                       infinilm::global_state::ForwardContext &forward_context) const;
 
     infinilm::runtime::Tensor embed_tokens_weight() const { return language_model_->embed_tokens_weight(); }
+    size_t local_layer_begin() const { return language_model_->local_layer_begin(); }
+    size_t local_layer_end() const { return language_model_->local_layer_end(); }
 
 private:
     Gemma4TextConfigData cfg_;
     Gemma4VisionConfigData vcfg_;
     Gemma4AudioConfigData acfg_;
+    size_t pp_size_{1};
+    size_t pp_stage_{0};
     std::shared_ptr<Gemma4TextModel> language_model_;
     std::shared_ptr<Gemma4VisionModel> vision_tower_;
     std::shared_ptr<Gemma4MultimodalEmbedder> embed_vision_;
@@ -46,6 +51,7 @@ public:
                                    infinilm::backends::AttentionBackend attention_backend,
                                    const infinilm::layers::moe::EPConfig &ep);
 
+    std::vector<size_t> single_row_decode_layout() const override;
     bool needs_static_prefill_metadata() const override { return true; }
 
     Output forward(const Input &input,
@@ -62,6 +68,8 @@ private:
     Gemma4AudioConfigData acfg_;
     int tp_rank_{0};
     int tp_size_{1};
+    int pp_stage_{0};
+    int pp_size_{1};
     infinicclComm_t tp_comm_{nullptr};
     std::shared_ptr<Gemma4Model> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
