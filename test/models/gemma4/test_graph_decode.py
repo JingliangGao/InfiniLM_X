@@ -64,3 +64,59 @@ def test_graph_decode_matches_eager(monkeypatch):
             np.testing.assert_array_equal(
                 lhs, rhs, err_msg=f"case {case.id}, step {step}"
             )
+
+
+def test_graph_capacity_recovery(monkeypatch):
+    """Exercise both sides of the static cache limit on one live engine."""
+    model = Path(os.getenv("GEMMA4_E2B_MODEL_DIR", "/data/models/gemma-4-E2B-it"))
+    if not (model / "config.json").exists():
+        pytest.skip(f"Gemma 4 weights unavailable at {model}")
+    device = os.getenv("GEMMA4_DEVICE", "metax")
+    if device not in ("mars", "metax"):
+        pytest.skip("Requires a Mars or MetaX provider")
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "scripts" / "gemma4_eval")
+    )
+    from runners import NativeRunner
+    from workloads import Case
+
+    monkeypatch.setenv("INFINILM_REQUIRE_DEVICE_GRAPH", "1")
+    capacity = 4096
+    runner = NativeRunner(model, device, 1, capacity, graph=True)
+    try:
+        short = Case("short", "text", " hello" * 16)
+        ref = runner.run(short, 8, True, capture_logits=True)
+        overhead = len(ref["input_ids"]) - 16
+
+        def at_length(n, count):
+            case = Case(str(n), "text", " hello" * (n - overhead))
+            result = runner.run(case, count, True)
+            assert len(result["input_ids"]) == n
+            return result["token_ids"]
+
+        # The final emitted token need not occupy a KV slot. An exactly
+        # full prefill can emit one token but cannot decode another one.
+        assert len(at_length(capacity, 2)) == 1
+        assert not at_length(capacity + 1, 2)
+        assert len(at_length(capacity - 1, 3)) == 2
+        for _ in range(2):
+            out = runner.run(short, 8, True, capture_logits=True)
+            assert out["token_ids"] == ref["token_ids"]
+            np.testing.assert_array_equal(out["logits"], ref["logits"])
+        # Cross multiple windows without resetting the graph. Avoid retaining
+        # thousands of vocabulary-sized logits on the host for this check.
+        long_case = Case("long", "text", "Count from one to ten.")
+        long_count = 2049
+        first = runner.run(long_case, long_count, True)
+        reset = runner.run(short, 8, True, capture_logits=True)
+        np.testing.assert_array_equal(reset["logits"], ref["logits"])
+        second = runner.run(long_case, long_count, True)
+        assert len(first["token_ids"]) == long_count
+        assert first["token_ids"] == second["token_ids"]
+        assert runner.execution["eager"]["steps"] == 8
+        assert sum(
+            runner.execution.get(k, {}).get("steps", 0)
+            for k in ("device_graph", "mixed_graph")
+        ) == 29 + 2 * (long_count - 1), runner.execution
+    finally:
+        runner.close()

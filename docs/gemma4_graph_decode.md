@@ -173,6 +173,39 @@ GEMMA4_GRAPH_MODEL_DIR=/data/models/gemma-4-31B-it GEMMA4_GRAPH_CACHE_LEN=1280 \
 
 排错时取消严格模式，单独运行 INFINICORE_DISABLE_DEVICE_GRAPH_SEGMENTS=1 加 --graph。若 host_replay 也错，先核对输入更新、视图和内存复用。若只有设备图错，检查 provider 的流、同步、指针和生命周期。诊断完清掉该环境变量。不要把 capture 子命令当作图捕获开关，它保存的是精度对照数据。
 
+## Mars 稳定性与边界回归
+
+先运行 `test/models/gemma4/test_graph_decode.py`，在 E2B 上检查短请求、跨窗、超容量拒绝、恢复和连续长生成。严格对照逐元素检查 logits。原生 FA 与 eager 归约顺序不同，严格对照可能失败，不能只看首 token。InfiniOps 的 `tests/static_decode_replay.cc` 另外用标记行检查 1、2、511–514、1023–1026、1279、1280，最后回到 1、2。编译后分别传入 0、1、3、12、16、32，覆盖自动和手动分片。
+
+整模型对照使用 `scripts/gemma4_eval/graph_stability.py`。准备两套 Python 包和配套动态库，OFF 对应默认分段图，ON 对应 hcFlashAttn。每个模型用新的结果目录，依次执行下列四个独立进程。相同模型、权重、缓存容量和素材必须保持不变。示例中的 ON 和 OFF 目录各含 python/infinilm/_lib，SDK 和驱动路径已配置。
+
+```bash
+set -e
+for m in E2B E4B 31B; do
+    cap=4096
+    rounds=20
+    if [ "$m" = E2B ]; then rounds=150; fi
+    if [ "$m" = 31B ]; then cap=2048; fi
+    for mode in eager mixed_graph device_graph host_replay; do
+        pkg=OFF
+        n=$rounds
+        if [ "$mode" = device_graph ] || [ "$mode" = host_replay ]; then pkg=ON; fi
+        if [ "$mode" = host_replay ]; then n=0; fi
+        PYTHONPATH="$PWD/$pkg/python:$PYTHONPATH" \
+        LD_LIBRARY_PATH="$PWD/$pkg/python/infinilm/_lib:$LD_LIBRARY_PATH" \
+        python scripts/gemma4_eval/graph_stability.py "/data/models/gemma-4-$m-it" "$mode" \
+            --cache-len "$cap" --rounds "$n" --eval-root /data/eval_gemma4 --output "results/stability/$m"
+    done
+done
+```
+
+每次请求核验实际输入长度、生成长度和 logits 有限性。同一路径重复请求比较全部 token 和 logits 摘要。每个图进程检查 prefill 次数和回放模式，短请求循环开始前、每 10 轮及结束时采样设备剩余显存。采样反映设备整体变化，不能证明不存在泄漏。
+
+- `eager` 保存参考 logits。静态缓存最后一格写入后还能输出一个 token，该输出无需再次写入缓存。
+- `mixed_graph` 要求与 eager 的 token 和 logits 完全一致。
+- `device_graph` 要求单设备段、首步 logits 一致，记录相对 eager 的完整差异。查看 `same_tokens`、`same_logits` 和 `max_abs`。最大误差仅比较相同历史，包括首个分歧位置。脚本正常退出不代表通过严格数值回归。
+- `host_replay` 在 ON 构建中保留录制的算子，禁用设备图段，检查与 `device_graph` 的输入、token 和 logits 摘要一致。张量计算仍在 GPU 上。
+
 ## 怎么拆分性能收益
 
 在同一 Release 构建中，额外跑一次仅回放算子的对照。确保没有设置 INFINILM_REQUIRE_DEVICE_GRAPH。这个开关只用于诊断。
