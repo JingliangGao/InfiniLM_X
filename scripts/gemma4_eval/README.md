@@ -138,12 +138,54 @@ This path requires BF16 MoE and a `local_allreduce` group matching the
 tensor-parallel group. All ranks must own equal expert counts of at least K.
 The 128-expert model uses 64 complete experts per rank on two devices.
 
-Collectives operate on [N,H] local partials. With an SDK that advertises
-`kFp32ExpertPartials` the reduction precedes BF16 rounding. This doubles
-the expert collective payload relative to BF16. Check token agreement and
-measure decode on the actual devices. The order of floating-point additions
-can still differ from a single device. Inspect the per-rank trace and verify
-that all `RoutedExperts` calls execute on the intended devices.
+Collectives operate on [N,H] local partials. An SDK can advertise
+`kFp32ExpertPartials` for whole-expert shards with an expert map and
+`kFp32WidthPartials` for tensor-parallel width shards without a map.
+In either supported layout, reduce in FP32 and round once to BF16 before
+normalization. This doubles the expert payload relative to BF16. Older
+providers without the corresponding capability retain their BF16 path.
+Check token agreement and measure decode on the actual devices. The order
+of floating-point additions can still differ from a single device. Inspect the
+per-rank trace and verify that all `RoutedExperts` calls execute on their
+intended devices.
+
+### Optional native execution settings
+
+Set these before loading the model. Each setting defaults to off. The JSON
+report records explicit values, including `0`. Run a separate process for
+each comparison and keep the model, media, prompt IDs, output length, device
+affinity and TP/EP layout fixed.
+
+| Variable set to 1 | Effect and limits |
+| --- | --- |
+| `INFINILM_GEMMA4_VISION_BATCH` | Process two adjacent compatible BF16 images as an independent batch on Mars, MetaX or NVIDIA. Other spans keep their own attention and positions. |
+| `INFINILM_GEMMA4_VISION_QKV` | Pack the vision Q/K/V projections at load time when clipped linears are disabled. |
+| `INFINILM_GEMMA4_DEVICE_DECODE` | Enable the single-token Mars/MetaX fusion paths for Q/K/V normalization with RoPE and cache write, and for router/expert normalization. Eligible parallel steps also pair the two local feed-forward results for one AllReduce. |
+| `INFINILM_GEMMA4_FP32_REDUCTIONS` | Use tiled FP32 attention softmax and FP32 vision pooling on eligible paths. Measure the extra casts and memory separately. |
+
+When decoding one BF16 row outside graph capture on Mars or MetaX with a
+parallel communication group, the shared MLP defers its AllReduce. Its local
+BF16 result and the expert partial occupy separate rows of one [2,H] buffer.
+For FP32 expert partials, widening the shared row is exact. The collective
+sums the two rows independently across ranks. The results are converted back
+to BF16 before their respective normalizations. Two collective launches
+become one per eligible layer. The wider shared row can increase total bytes,
+so check both the trace and untraced latency. Multi-row prefill and graph
+capture keep separate reductions.
+
+With vision batching, the attention masks and positions remain independent.
+Mars keeps the original per-image FFN projection shapes to preserve the BF16
+GEMM reduction order. Check both the encoder output and generation with
+`test/models/gemma4/test_vision_batch.py`. Run
+`test/models/gemma4/test_parallel_decode.py` on two devices to compare
+generated IDs and the per-rank AllReduce counts and sizes with fusion off
+and on. These short regressions do not replace the full capture comparison.
+
+Use the corresponding `docs/ops_{mars,metax}_gemma4.json` profile when
+building InfiniOps. Record the actual device and communication library.
+For greedy validation, keep early stopping in both runners and report
+the first unequal token including EOS. A performance run forces the configured
+output length and cannot establish sequence equivalence.
 
 ## Performance and trace
 
@@ -213,6 +255,16 @@ python "$BENCH" compare --capture-dir results/e2b/native --reference-dir results
 Run the two engines separately so the checkpoint can reuse GPU memory. The
 reference uses Transformers eager BF16 and FFmpeg for audio. Use
 `--hf-device-map balanced` with Accelerate when the reference needs two devices.
+
+On torch-mars builds without `grouped_mm` and without support for concatenating
+a one-dimensional empty tensor with rank-4 KV, pass `--hf-mars-compat` to
+`reference` or `suite`. This selects Transformers eager experts for MoE and
+gives each empty cache tensor its per-layer batch, head and width dimensions
+with a sequence length of zero. The change is scoped to the reference process
+during generation. It preserves cached generation, logits and independent
+greedy selection. The report records the selected expert implementation,
+cache setting and compatibility flag. Keep reference processes isolated
+because the scoped override affects the Transformers class in that process.
 `--compare-tokens` applies the same output limit to both captures. The default
 uses the official correctness limits, 256 for text and 128 for media. Each
 capture stores full FP32 logits rows and can use several GB of disk.

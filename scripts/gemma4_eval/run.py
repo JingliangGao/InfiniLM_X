@@ -98,6 +98,12 @@ def environment(device):
                 "OMP_NUM_THREADS",
                 "INFINI_OPS_TRACE_CALLS",
                 "INFINILM_BENCH_TRACE",
+                "INFINILM_GEMMA4_VISION_BATCH",
+                "INFINILM_GEMMA4_VISION_QKV",
+                "INFINILM_GEMMA4_DEVICE_DECODE",
+                "INFINILM_GEMMA4_FP32_REDUCTIONS",
+                "MARS_VISIBLE_DEVICES",
+                "HPCC_VISIBLE_DEVICES",
             )
             if key in os.environ
         },
@@ -306,6 +312,11 @@ def parse_args():
     parser.add_argument("--modality", action="append", choices=MODALITIES)
     parser.add_argument("--trace-tokens", type=int)
     parser.add_argument("--compare-tokens", type=int)
+    parser.add_argument(
+        "--hf-mars-compat",
+        action="store_true",
+        help="Use eager MoE and rank-aware empty KV tensors for the torch-mars reference",
+    )
     parser.add_argument("--hf-device", default="cuda")
     parser.add_argument("--hf-device-map", choices=["balanced", "auto"])
     parser.add_argument("--capture-dir", type=Path)
@@ -314,6 +325,8 @@ def parse_args():
     parser.add_argument("--require-token-match", action="store_true")
     parser.add_argument("--require-clean-trace", action="store_true")
     args = parser.parse_args()
+    if args.hf_mars_compat and args.mode not in ("reference", "suite"):
+        parser.error("--hf-mars-compat applies to reference and suite only")
     if args.expert_parallel:
         if args.mode in ("reference", "compare"):
             parser.error("--expert-parallel applies to native workloads only")
@@ -362,6 +375,8 @@ def model_command(args, mode, output):
         command += ["--modality", modality]
     if mode == "reference":
         command += ["--hf-device", args.hf_device]
+        if args.hf_mars_compat:
+            command.append("--hf-mars-compat")
         if args.hf_device_map is not None:
             command += ["--hf-device-map", args.hf_device_map]
     else:
@@ -476,7 +491,12 @@ def main():
         "experiment": {"modalities": modalities},
     }
     if args.mode == "reference":
-        runner = ReferenceRunner(args.model, args.hf_device, args.hf_device_map)
+        runner = ReferenceRunner(
+            args.model,
+            args.hf_device,
+            args.hf_device_map,
+            mars_compat=args.hf_mars_compat,
+        )
         report.update(
             cases=generate_artifacts(runner, workloads, modalities, args),
             model_load_ms=runner.load_ms,
@@ -489,6 +509,9 @@ def main():
                 "resolved_device_map": runner.device_map,
                 "dtype": "bfloat16",
                 "attention": "eager",
+                "experts": runner.experts,
+                "use_cache": runner.use_cache,
+                "hf_mars_compat": args.hf_mars_compat,
                 "ffmpeg": shutil.which("ffmpeg"),
             },
         )

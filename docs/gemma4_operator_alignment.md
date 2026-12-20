@@ -124,3 +124,19 @@ pytest -v test/models/gemma4/
 - NVIDIA 低精度视觉 RoPE 仅在配套实现 1 存在时选择逐项舍入。单 KV 头预填充按查询头分批，K 和 V 通过只读视图共享存储。
 - 对照时记录注意力与专家后端。Transformers 的 `attn_implementation="eager"` 与 `transformers/integrations/moe.py` 中的 `grouped_mm_experts_forward` 可同时启用。具有 Cast 实现的 CPU 和 NVIDIA 分组路径保留 FP32 路由权重，以 Top-K 顺序用 FP32 累加后再转换。该路径仍有主机分桶。MetaX 的 RoutedExperts 路径单独验证。
 - 逐 token 结果需标明 HF 和框架是否使用 KV 缓存。比较完整生成序列，包括提前停止和多余 token。执行 `python -m pytest -q -rs test/runtime/test_checkpoint_raw_loading.py test/runtime/test_chunked_prefill_sched.py test/models/gemma4`，缺少权重导致的跳过单独列出。
+
+## 7. 26B 视觉与单步解码的可选路径
+
+参考文件均为 `transformers/models/gemma4/modeling_gemma4.py`。环境开关见
+[`scripts/gemma4_eval/README.md`](../scripts/gemma4_eval/README.md#optional-native-execution-settings)。
+
+| Transformers 参考 | 框架文件与入口 | 输入 | 输出 | 计算差异和限制 |
+| --- | --- | --- | --- | --- |
+| `Gemma4VisionAttention.forward` | `csrc/models/gemma4/gemma4_vision.cpp` 视觉注意力 | 隐状态、Q/K/V 权重、二维位置 | 同形视觉隐状态，保留原类型 | 合并无裁剪的线性投影，按图独立计算注意力。相邻两张 BF16 图须网格一致，注意力分数合计上限 512 MiB。Mars 按单图行数执行前馈投影，保留 BF16 矩阵乘法的归约顺序 |
+| `Gemma4TextAttention.forward` | `csrc/models/gemma4/gemma4_attention.cpp` 中的 `FusedQkvNormRopeCache` | Q、可选 K/V、归一化权重、RoPE 表、位置、epsilon、缓存偏移和可写缓存 | Q 为 [1,H,D]，沿用输入类型，原位更新独立层的 K/V | Mars/MetaX 单步解码需配套的缓存后置接口，图捕获沿用动态槽位路径 |
+| `Gemma4TextRouter.forward` 和 `Gemma4TextDecoderLayer.forward` | `csrc/models/gemma4/gemma4_moe.cpp` 中的 `FusedRouterExpertNorm` | BF16 输入 [1,H]、两组 BF16 权重 [H]、FP32 epsilon 和缩放系数 | 路由及专家两份 BF16 [1,H] | 共享 FP32 平方和，保留两条路径各自的舍入点。路由选择和专家计算另行执行 |
+| `Gemma4TextExperts.forward` 和 `Gemma4TextDecoderLayer.forward` | `gemma4_moe.cpp` 中的 `RoutedExperts` 和 `gemma4_text.cpp` 中的共享 MLP | BF16 [N,H]、路由编号及权重 [N,K]、本卡专家权重、可选 int32 专家映射 [G] | 局部和 [N,H]，支持对应能力的多卡实现保留 FP32，归约后返回 BF16 [N,H] | 按专家切分检查 `kFp32ExpertPartials`，按中间维切分检查 `kFp32WidthPartials`。映射值 -1 表示本卡不计算该专家，沿 Top-K 顺序累加与 HF eager 的逐专家顺序可能不同 |
+
+单步 BF16 解码在 Mars 或 MetaX 上启用 `INFINILM_GEMMA4_DEVICE_DECODE=1` 且有并行通信组、未进行图捕获时，共享 MLP 的本地投影和专家部分和分别写入 [2,H] 的两行。若专家部分和为 FP32，共享行从 BF16 精确扩展到 FP32。一次 AllReduce 分别对两行跨卡求和，转回 BF16 后各自归一化。每层减少一次通信调用，单次载荷增大。用 `test/models/gemma4/test_parallel_decode.py` 检查两种切分下每张卡的通信次数、字节数和生成词元。
+
+分块 FP32 softmax 与视觉池化用于核查低精度归约误差。请分别保存 HF eager 与框架的提示词 ID、生成 ID 和首次分歧位置。相同的多图合批结果只说明该开关的前后差异，完整 26B 仍须单独比对。

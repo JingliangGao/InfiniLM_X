@@ -372,6 +372,16 @@ def test_gemma4_backend_operator_profiles():
     docs = Path(__file__).resolve().parents[2] / "docs"
     mars = json.loads((docs / "ops_mars_gemma4.json").read_text(encoding="utf8"))
     metax = json.loads((docs / "ops_metax_gemma4.json").read_text(encoding="utf8"))
+    # The extension also compiles Clover even when only Gemma is loaded.
+    for name in (
+        "clover_block_conv1d",
+        "clover_coreset",
+        "clover_live_mask",
+        "clover_local_memory",
+        "clover_mask_routes",
+        "clover_merge_moe",
+    ):
+        assert mars[name] == metax[name] == {"public_api_only": True}
     assert mars.pop("flash_attn_with_kvcache") == {"implementations": [1]}
     assert metax.pop("flash_attn_with_kvcache") == {"public_api_only": True}
     assert mars == metax
@@ -427,3 +437,65 @@ def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path):
     assert report["cases"]["window"]["max_abs"] == 0.5
     with pytest.raises(AssertionError, match="repeat mismatch"):
         stability.check(args, Runner(drift=True))
+
+
+def test_hf_mars_compat_reference_only(benchmark, monkeypatch, tmp_path):
+    argv = [
+        "run.py",
+        "suite",
+        "--output",
+        str(tmp_path),
+        "--model",
+        str(tmp_path),
+        "--eval-root",
+        str(tmp_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert not benchmark.parse_args().hf_mars_compat
+    argv.append("--hf-mars-compat")
+    args = benchmark.parse_args()
+    assert "--hf-mars-compat" in benchmark.model_command(args, "reference", tmp_path)
+    for mode in ("performance", "capture", "trace", "_trace_worker"):
+        assert "--hf-mars-compat" not in benchmark.model_command(args, mode, tmp_path)
+    argv[1] = "capture"
+    with pytest.raises(SystemExit):
+        benchmark.parse_args()
+
+
+def test_rank_empty_kv_preserves_values_and_layout(benchmark):
+    from runners import _rank_empty_kv
+
+    torch = pytest.importorskip("torch")
+    keys = torch.randn(2, 4, 3, 8, dtype=torch.bfloat16)
+    values = torch.randn(2, 4, 3, 16, dtype=torch.bfloat16)
+    cache = SimpleNamespace(keys=keys.new_empty(0), values=values.new_empty(0))
+    _rank_empty_kv(cache, keys, values)
+    for empty, data in ((cache.keys, keys), (cache.values, values)):
+        assert empty.shape == (*data.shape[:2], 0, data.shape[-1])
+        assert empty.dtype == data.dtype and empty.device == data.device
+        assert torch.equal(torch.cat([empty, data], dim=-2), data)
+    cache.keys, cache.values = keys, values
+    _rank_empty_kv(cache, keys, values)
+    assert cache.keys is keys and cache.values is values
+
+
+def test_mars_cache_scoped_initialization(benchmark):
+    from runners import _mars_dynamic_cache
+
+    torch = pytest.importorskip("torch")
+    cache = pytest.importorskip("transformers.cache_utils")
+    original = cache.DynamicLayer.lazy_initialization
+    k = torch.randn(1, 2, 5, 8)
+    v = torch.randn_like(k)
+    with _mars_dynamic_cache():
+        for layer in (cache.DynamicLayer(), cache.DynamicSlidingWindowLayer(4)):
+            layer.lazy_initialization(k, v)
+            assert layer.keys.shape == layer.values.shape == (1, 2, 0, 8)
+            actual = layer.update(k, v)
+            assert torch.equal(actual[0], k)
+            assert torch.equal(actual[1], v)
+            k2, v2 = layer.update(k[:, :, :1], v[:, :, :1])
+            span = 3 if layer.is_sliding else 5
+            assert torch.equal(k2, torch.cat([k[:, :, -span:], k[:, :, :1]], dim=-2))
+            assert torch.equal(v2, torch.cat([v[:, :, -span:], v[:, :, :1]], dim=-2))
+    assert cache.DynamicLayer.lazy_initialization is original
