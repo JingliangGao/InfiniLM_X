@@ -72,6 +72,8 @@ void require_provider(infinilm::runtime::Runtime &runtime, const char *name) {
 template <class Op, class... Args>
 void submit_required(infinilm::runtime::Runtime &runtime, const char *name, const Args &...args) {
     if constexpr (has_public_op<Op>) {
+        // DefaultConfig validates the device and first active implementation.
+        // Avoid materializing an additional provider list on every decode step.
         infinilm::execution::submit<Op>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                                         Op::DefaultConfig(runtime.device().type()), args...);
     } else {

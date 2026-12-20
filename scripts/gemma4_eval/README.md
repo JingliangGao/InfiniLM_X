@@ -37,7 +37,17 @@ at compile time. Install all components into the same prefix.
 MetaX uses `docs/ops_metax_gemma4.json` with segmented graph replay.
 Mars uses `docs/ops_mars_gemma4.json`. Add `-DINFINIOPS_MARS_HC_FLASH=ON`
 to enable native BF16 decode attention with hcFlashAttn. The default is
-segmented replay. Rebuild and restart the process when switching providers.
+segmented replay. The Mars manifest requests FlashAttnWithKvcache slot 1.
+Its header only defines the specialization when HC_FLASH is enabled.
+InfiniOps registers compiled specializations, so a default build lists no
+native slot and the graph uses segmented replay. Rebuild and restart the
+process when switching providers.
+
+The reduced NVIDIA manifest (`docs/ops_nvidia_gemma4_fusion.json`) exercises
+the CUDA fusion and grouped-expert tests. It does not qualify audio or the
+Mars/MetaX device-routing path. The pinned native Clip, Softplus and
+RoutedExperts implementations target Mars and MetaX. Router/expert decode
+fusion is similarly gated on those devices in the model.
 For Mars, set the following InfiniOps CMake options from the InfiniLM root
 in an HPCC environment with `htcc` on PATH.
 
@@ -180,6 +190,13 @@ GEMM reduction order. Check both the encoder output and generation with
 `test/models/gemma4/test_parallel_decode.py` on two devices to compare
 generated IDs and the per-rank AllReduce counts and sizes with fusion off
 and on. These short regressions do not replace the full capture comparison.
+
+In single-row eager attention the reusable score buffer grows geometrically.
+For H local query heads, C active keys and B bytes per score, its retained
+capacity stays below 2 × H × C × B bytes per layer, with C the maximum seen
+by that layer. Prefill and graph recording allocate separately. Check the
+maximum per-rank process usage over the target cache lengths before raising
+the limit. Snapshot memory after a short workload is not a peak measurement.
 
 Use the corresponding `docs/ops_{mars,metax}_gemma4.json` profile when
 building InfiniOps. Record the actual device and communication library.

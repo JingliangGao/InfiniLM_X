@@ -40,7 +40,7 @@ INFINILM_REQUIRE_DEVICE_GRAPH=1 python scripts/gemma4_eval/run.py performance --
 | E2B、E4B | 8 / 1 或 2 | 4096 | 32 / 12 |
 | 31B | 32 / 滑窗 16、全局 4 | 2048 | 16 / 3 |
 
-InfiniOps 通过 C++ 宏选择后端配置。只有 Mars 构建同时定义 `WITH_MARS` 和 `INFINIOPS_MARS_HC_FLASH` 时才编译上表。自动模式在构造算子时查询设备名，型号、头数、头维、缓存容量或窗口不匹配时使用 1。回放时不再查询。未开启 hcFlashAttn 的 Mars 和 MACA 均使用分段图。
+InfiniOps 通过 C++ 宏选择后端配置。只有 Mars 构建同时定义 `WITH_MARS` 和 `INFINIOPS_MARS_HC_FLASH` 时才编译上表。自动模式在构造算子时查询设备名，型号、头数、头维、缓存容量或窗口不匹配时将 `num_splits` 设为 1，仍使用同一个原生实现。回放时不再查询。未开启 hcFlashAttn 的 Mars 和 MACA 均使用分段图。
 
 在 InfiniOps 根目录执行下列命令复现单算子扫描。默认采用 E2B 的 8 个查询头、1 个 KV 头，缓存容量 4096。可用第三个参数指定 E4B（8 个查询头、2 个 KV 头、容量 4096）或 31B（32 个查询头、滑窗 16 个 KV 头、全局 4 个 KV 头、容量 2048）。窗口长度分别为 512 和 1024。每组只捕获一次，按不同有效长度回放，包括满缓存后重回 17。CSV 各列为头维、分片数、长度、工作区字节数、相对单分片最大绝对差和回放中位耗时（微秒）。退出码检查运行错误、非有限值和尾部保护区；检查数值差异还需查看 CSV。
 

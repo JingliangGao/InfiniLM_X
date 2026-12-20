@@ -157,7 +157,7 @@ HF 同样在 text-005 答 1（期望 2）、text-007 答“四”（期望 4）�
 
 ## P1 · 设备端动态注意力（实验中，默认关闭）
 
-以已推送的 InfiniLM_X 44f79f8、InfiniCore 4a796c3、InfiniOps 657700d 为基线。Mars X203，InfiniOps Release、InfiniLM Debug。E2B 缓存 2048，每条生成 16 个 token。[复现步骤](gemma4_graph_decode.md#p1-实验开关)。
+以已推送的 InfiniLM_X 44f79f8、InfiniCore 4a796c3、InfiniOps 657700d 为基线。Mars X203，InfiniOps Release、InfiniLM Debug。E2B 缓存 2048，每条生成 16 个 token。[复现步骤](gemma4_graph_decode.md#mars-原生-hcflashattn-构建)。
 
 | 实验 | 结果 |
 | --- | --- |
