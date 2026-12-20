@@ -137,12 +137,12 @@ std::optional<size_t> NoneQuantization::local_output_features(const ParamsMap &p
     }
     const auto &weight = weight_it->second;
     switch (weight_layout(weight)) {
-        case WeightLayout::None:
-            return weight->ndim() == 2 ? std::optional<size_t>{weight->size(0)} : std::nullopt;
-        case WeightLayout::PackedNd:
-            return weight->ndim() == 2 ? std::optional<size_t>{weight->size(1)} : std::nullopt;
-        case WeightLayout::AscendNz:
-            return std::nullopt;
+    case WeightLayout::None:
+        return weight->ndim() == 2 ? std::optional<size_t>{weight->size(0)} : std::nullopt;
+    case WeightLayout::PackedNd:
+        return weight->ndim() == 2 ? std::optional<size_t>{weight->size(1)} : std::nullopt;
+    case WeightLayout::AscendNz:
+        return std::nullopt;
     }
     return std::nullopt;
 }
@@ -239,7 +239,6 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
                 throw std::runtime_error(
                     "Ascend FRACTAL_NZ weight layout requires an Ascend build of InfiniOps");
 #endif
-
             }
         } catch (...) {
             const auto failure = std::current_exception();

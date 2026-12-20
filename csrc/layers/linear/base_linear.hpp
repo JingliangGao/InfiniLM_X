@@ -30,8 +30,8 @@ public:
     // layers write directly into `output` when its shape and dtype match;
     // other schemes fall back to a fresh allocation and return that tensor.
     virtual infinilm::runtime::Tensor forward_into(infinilm::runtime::Runtime &runtime,
-                                                    infinilm::runtime::Tensor &input,
-                                                    infinilm::runtime::Tensor &output) const;
+                                                   infinilm::runtime::Tensor &input,
+                                                   infinilm::runtime::Tensor &output) const;
 
     // Local output feature count when forward_into can write into a caller
     // supplied dense output buffer; nullopt for quantized layouts.

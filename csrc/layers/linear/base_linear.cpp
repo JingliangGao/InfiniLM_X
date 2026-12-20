@@ -118,8 +118,8 @@ infinilm::runtime::Tensor BaseLinear::forward(infinilm::runtime::Runtime &runtim
 }
 
 infinilm::runtime::Tensor BaseLinear::forward_into(infinilm::runtime::Runtime &runtime,
-                                                    infinilm::runtime::Tensor &input,
-                                                    infinilm::runtime::Tensor &output) const {
+                                                   infinilm::runtime::Tensor &input,
+                                                   infinilm::runtime::Tensor &output) const {
     runtime.assertOwnerThread();
     if (!output) {
         return forward(runtime, input);
