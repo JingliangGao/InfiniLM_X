@@ -131,15 +131,21 @@ infinilm::runtime::Tensor NoneQuantization::forward_into(
     if (output->size(last) != weight->size(current_layout == WeightLayout::PackedNd ? 1 : 0)) {
         return {};
     }
-    auto input_contiguous = input->contiguous(runtime);
-    if (current_layout == WeightLayout::PackedNd) {
+    const bool packed = current_layout == WeightLayout::PackedNd;
+    // dense_projection validates in place. Preflight only when preparing
+    // a view could allocate memory or record a Copy before that validation.
+    if (input->is_contiguous() && (packed || weight->is_contiguous())) {
         return infinilm::layers::linear::dense_projection(
-            runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight),
-            bias_opt, alpha, output_dtype_, true, output);
+            runtime, input, weight, bias_opt, alpha, output_dtype_, packed, output);
+    }
+    infinilm::layers::linear::validate_projection(
+        runtime, input, weight, bias_opt, output->dtype(), packed);
+    auto input_contiguous = input->contiguous(runtime);
+    if (!packed) {
+        weight = weight->contiguous(runtime);
     }
     return infinilm::layers::linear::dense_projection(
-        runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)),
-        bias_opt, alpha, output_dtype_, false, output);
+        runtime, input_contiguous, weight, bias_opt, alpha, output_dtype_, packed, output);
 }
 
 std::optional<size_t> NoneQuantization::local_output_features(const ParamsMap &params) const {

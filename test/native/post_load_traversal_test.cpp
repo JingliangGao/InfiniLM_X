@@ -248,6 +248,31 @@ void typed_success_case(infinilm::runtime::Runtime &runtime, bool first_mode, bo
     check_fallback(Tensor::empty(runtime, {1, 1, 3}, DataType::kBFloat16));
     check_fallback(Tensor::empty(runtime, {1, 3, 2}, DataType::kFloat32)->narrow({{2, 0, 1}})->permute({0, 2, 1}));
 
+    const float padded_inputs[]{2, 0, 3, 0};
+    auto backing = Tensor::empty(runtime, {1, 2, 2}, DataType::kFloat32);
+    runtime.memcpyH2D(backing->data(), padded_inputs, sizeof(padded_inputs), false);
+    auto strided = backing->narrow({{2, 0, 1}})->permute({0, 2, 1});
+    auto projected = linear.forward_into(runtime, strided, reusable);
+    typed_require(!strided->is_contiguous() && projected->data() == reusable->data(), "strided input lost output reuse");
+    typed_require(typed_read(runtime, projected) == std::vector<float>{15, 26, 37}, "strided projection");
+
+    // A width mismatch on a strided input must not leave a Copy in the graph.
+    auto bad_input = Tensor::empty(runtime, {1, 3, 2}, DataType::kFloat32)->narrow({{2, 0, 1}})->permute({0, 2, 1});
+    typed_require(!bad_input->is_contiguous(), "expected a strided input");
+    runtime.startGraphRecording();
+    bool rejected = false;
+    try {
+        (void)linear.forward_into(runtime, bad_input, reusable);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    } catch (...) {
+        runtime.cancelGraphRecording();
+        throw;
+    }
+    auto graph = runtime.stopGraphRecording();
+    typed_require(rejected, "invalid input width accepted");
+    typed_require(graph->execution_report().operator_count == 0, "invalid projection recorded a copy");
+
     auto published = linear.weight();
     typed_rejected([&] { module->process_weights_after_loading(runtime, repeat_mode); });
     typed_require(quant->typed_calls == 1, "repeat reached quant");
