@@ -45,7 +45,11 @@ cmake --install build/ops-metax-fa
 g++ -std=c++17 -DWITH_METAX -I"$INFINI_ROOT/include" -I"$MACA_PATH/include" "$OPS/tests/static_decode_replay.cc" -L"$INFINI_ROOT/lib" -linfiniops -linfinirt -o replay
 for s in 0 3 8 12 24; do ./replay "$s" || exit 1; done
 g++ -std=c++17 -O2 -DWITH_METAX -I"$OPS/src" -I"$MACA_PATH/include" "$OPS/tests/native_flash_splits.cc" -L"$MACA_PATH/lib" -lmcFlashAttn -lmcruntime -o scan
-for m in E2B E4B 31B; do for d in 256 512; do ./scan "$d" scan "$m" > "$m-$d.csv"; done; done
+for m in E2B E4B 31B; do
+  for d in 256 512; do
+    ./scan "$d" scan "$m" > "$m-$d.csv" || exit 1
+  done
+done
 ```
 
 重新编译 InfiniLM 后，用统一 performance 命令传入 `--device metax --graph`。检查每步报告为 `device_graph`、设备段为 1、主机段为 0。仅设置严格模式不能排除分段图。按文末稳定性测试顺序执行 eager、device_graph、host_replay，均加 `--device metax`。P0 对照用独立的 OFF 构建运行 mixed_graph。
@@ -89,7 +93,7 @@ for model in E4B 31B; do
 done
 ```
 
-单层耗时来自独立设备图回放，覆盖 hcFlashAttn 和分片归并，不含 QKV 投影、RoPE、KV 写入和输出投影。将两类单层耗时分别乘模型中的层数再求和，可估算每步的注意力计算开销。完整图中不存在每层单独启动设备图的开销，且缓存状态不同，估算值须与模型实测分开报告。
+单层耗时来自独立设备图回放，覆盖 hcFlashAttn 和分片归并，不含 QKV 投影、RoPE、KV 写入和输出投影。将滑窗和全局注意力的单层耗时分别乘以各自的层数，再将两项相加，可估算每步的注意力计算开销。完整图中不存在每层单独启动设备图的开销，且缓存状态不同，估算值须与模型实测分开报告。
 
 ### Mars X203 单行 BF16 GEMV 实验
 
@@ -209,7 +213,7 @@ GEMMA4_GRAPH_MODEL_DIR=/data/models/gemma-4-31B-it GEMMA4_GRAPH_CACHE_LEN=1280 \
 
 ## Mars 稳定性与边界回归
 
-先运行 `test/models/gemma4/test_graph_decode.py`，在 E2B 上检查短请求、跨窗、超容量拒绝、恢复和连续长生成。严格对照逐元素检查 logits。原生 FA 与 eager 归约顺序不同，严格对照可能失败，不能只看首 token。InfiniOps 的 `tests/static_decode_replay.cc` 另外用标记行检查 1、2、511–514、1023–1026、1279、1280，最后回到 1、2。编译后分别传入 0、1、3、12、16、32，覆盖自动和手动分片。
+先运行 `test/models/gemma4/test_graph_decode.py`，在 E2B 上检查短请求、跨窗、超容量拒绝、恢复和连续长生成。严格对照逐元素检查 logits。原生 FA 与 eager 归约顺序不同。[已有实验](gemma4_experiments.md)中两种后端均未通过严格对照，不能只看首 token。InfiniOps 的 `tests/static_decode_replay.cc` 另外用标记行检查 1、2、511–514、1023–1026、1279、1280，最后回到 1、2。编译后分别传入 0、1、3、12、16、32，覆盖自动和手动分片。
 
 整模型对照使用 `scripts/gemma4_eval/graph_stability.py`。准备两套 Python 包和配套动态库，OFF 对应默认分段图，ON 对应 hcFlashAttn。每个模型用新的结果目录，依次执行下列四个独立进程。相同模型、权重、缓存容量和素材必须保持不变。示例中的 ON 和 OFF 目录各含 python/infinilm/_lib，SDK 和驱动路径已配置。
 
@@ -237,7 +241,7 @@ done
 
 - `eager` 保存参考 logits。静态缓存最后一格写入后还能输出一个 token，该输出无需再次写入缓存。
 - `mixed_graph` 要求与 eager 的 token 和 logits 完全一致。
-- `device_graph` 要求单设备段、首步 logits 一致，记录相对 eager 的完整差异。查看 `same_tokens`、`same_logits` 和 `max_abs`。最大误差仅比较相同历史，包括首个分歧位置。脚本正常退出不代表通过严格数值回归。
+- `device_graph` 要求恰好 1 个设备段、0 个主机段，且首步 logits 一致，记录相对 eager 的完整差异。查看 `same_tokens`、`same_logits` 和 `max_abs`。最大误差仅比较相同历史，包括首个分歧位置。脚本正常退出不代表通过严格数值回归。
 - `host_replay` 在 ON 构建中保留录制的算子，禁用设备图段，检查与 `device_graph` 的输入、token 和 logits 摘要一致。张量计算仍在 GPU 上。
 
 ## 怎么拆分性能收益

@@ -130,6 +130,8 @@ def test_gemma4_e2b_fixed_20_text_prompts():
 
 
 def test_gemma4_e2b_text_zero_cpu_fallback():
+    if DEVICE.strip().lower().partition(":")[0] == "cpu":
+        pytest.skip("checking CPU fallback requires an accelerator")
     model_dir = _model_dir()
     if not (model_dir / "model.safetensors").exists():
         pytest.skip(f"Gemma 4 E2B weights not found at {model_dir}")

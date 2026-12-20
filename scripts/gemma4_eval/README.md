@@ -37,11 +37,18 @@ at compile time. Install all components into the same prefix.
 MetaX uses `docs/ops_metax_gemma4.json`. Add `-DINFINIOPS_METAX_MC_FLASH=ON`
 to the InfiniOps build for native BF16 single-row decode with mcFlashAttn.
 See [C550 build and replay checks](../../docs/gemma4_graph_decode.md#metax-c550-原生-mcflashattn).
-Run `graph_stability.py` with `--device metax` for MACA. Native FA changes
-BF16 reduction order and may change generated tokens. Keep it opt-in.
+Run `graph_stability.py` with `--device metax` for MACA.
 
 Mars uses `docs/ops_mars_gemma4.json`. Add `-DINFINIOPS_MARS_HC_FLASH=ON`
 to enable native BF16 decode attention with hcFlashAttn.
+
+Keep both options off for strict comparisons. Native attention changes BF16
+reduction order. In the [December 20 experiments](../../docs/gemma4_experiments.md),
+12 of 14 Mars sequences matched eager and none matched all logits bit for bit.
+On MetaX, 71 of 73 sequences matched eager. E4B first diverged on image-001
+at token 7. On a 64 GiB Mars X203, the 31B stress test with a 2048-token cache
+left about 1.25 MiB free with native attention. Check memory headroom before
+enabling it. These measurements cover dense models.
 
 Both manifests request `FlashAttnWithKvcache` slot 1. InfiniOps registers
 that slot only when the matching native provider is compiled. Static decode
@@ -253,7 +260,9 @@ Each memory snapshot reports usage at one sampled instant.
 | Decode throughput | Tokens after the first divided by first-to-last token time |
 | End-to-end time and throughput | Local chat wall time and completion tokens divided by that time |
 
-`trace` runs in a separate process with eager execution. It writes the raw
+`trace` runs in a separate process and uses eager execution by default.
+When `--graph` is requested, check `execution` in `trace_workload.json` for
+the actual modes. The trace writes the raw
 InfiniOps call stream alongside native per-device scopes for weight loading,
 post-load work, prefill, decode and sampling. The trace also records CCL
 collectives and runtime host transfers. `trace_summary.json` reports observed
