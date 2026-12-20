@@ -56,7 +56,7 @@ public:
      */
     Tensor forward(Runtime &runtime, const Tensor &indices) const;
 
-    // Writes into reusable `out` storage when its shape/dtype/device match.
+    // Reuses contiguous storage with matching shape, dtype and device.
     Tensor forward_into(Runtime &runtime, const Tensor &indices, Tensor &out) const;
 
     // Module information

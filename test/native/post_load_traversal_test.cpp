@@ -8,6 +8,7 @@
 #include "runtime/context.hpp"
 #include "runtime/runtime.hpp"
 
+#include "../../csrc/layers/embedding/embedding.hpp"
 #include "../../csrc/layers/linear/base_linear.hpp"
 #include <cassert>
 #include <cstdio>
@@ -230,11 +231,46 @@ void typed_success_case(infinilm::runtime::Runtime &runtime, bool first_mode, bo
     auto output = linear.forward(runtime, input);
     typed_require(output->shape() == infinilm::runtime::Shape{1, 1, 3}, "typed NONE forward shape");
     typed_require(typed_read(runtime, output) == std::vector<float>{15, 26, 37}, "typed NONE independent forward oracle");
+    using infinilm::runtime::DataType;
+    using infinilm::runtime::Tensor;
+    auto reusable = Tensor::empty(runtime, output->shape(), output->dtype());
+    auto reused = linear.forward_into(runtime, input, reusable);
+    typed_require(reused->data() == reusable->data(), "dense output was not reused");
+    typed_require(typed_read(runtime, reused) == std::vector<float>{15, 26, 37}, "reused projection");
+
+    auto check_fallback = [&](Tensor scratch) {
+        auto value = linear.forward_into(runtime, input, scratch);
+        typed_require(value->data() != scratch->data(), "incompatible scratch reused");
+        typed_require(value->shape() == output->shape() && value->dtype() == output->dtype(), "fallback shape or dtype");
+        typed_require(typed_read(runtime, value) == std::vector<float>{15, 26, 37}, "fallback projection");
+    };
+    check_fallback(Tensor::empty(runtime, {1, 1, 2}, DataType::kFloat32));
+    check_fallback(Tensor::empty(runtime, {1, 1, 3}, DataType::kBFloat16));
+    check_fallback(Tensor::empty(runtime, {1, 3, 2}, DataType::kFloat32)->narrow({{2, 0, 1}})->permute({0, 2, 1}));
+
     auto published = linear.weight();
     typed_rejected([&] { module->process_weights_after_loading(runtime, repeat_mode); });
     typed_require(quant->typed_calls == 1, "repeat reached quant");
     typed_require(linear.weight()->data() == published->data() && linear.weight()->shape() == published->shape(), "repeat changed publication");
     typed_require(typed_read(runtime, linear.weight()) == expected_weight, "repeat changed markers");
+}
+
+void check_embedding_reuse(infinilm::runtime::Runtime &runtime) {
+    using infinilm::runtime::DataType;
+    using infinilm::runtime::Tensor;
+    infinilm::layers::Embedding embedding(runtime, 2, 3);
+    const float weights[]{1, 2, 3, 4, 5, 6};
+    const int64_t ids[]{1, 0};
+    runtime.memcpyH2D(embedding.weight()->data(), weights, sizeof(weights), false);
+    auto indices = Tensor::empty(runtime, {2}, DataType::kInt64);
+    runtime.memcpyH2D(indices->data(), ids, sizeof(ids), false);
+    auto backing = Tensor::empty(runtime, {3, 2}, DataType::kFloat32);
+    auto out = backing->permute({1, 0});
+    auto result = embedding.forward_into(runtime, indices, out);
+    typed_require(result->is_contiguous() && result->data() != backing->data(), "strided embedding output reused");
+    typed_require(typed_read(runtime, result) == std::vector<float>{4, 5, 6, 1, 2, 3}, "embedding values");
+    auto next = embedding.forward_into(runtime, indices, out);
+    typed_require(next->data() == result->data(), "dense embedding output was not reused");
 }
 
 void typed_throw_case(infinilm::runtime::Runtime &runtime) {
@@ -307,6 +343,7 @@ int main(int argc, char **argv) {
         }
         typed_no_matching_tls();
         auto runtime = infinilm::runtime::Runtime::create({Device::Type::kNvidia, 0});
+        check_embedding_reuse(*runtime);
         auto settings = std::make_shared<infinilm::global_state::InfinilmConfig>();
         settings->attention_backend = infinilm::backends::AttentionBackend::STATIC_ATTN;
         infinilm::engine::distributed::RankInfo rank{runtime->device()};

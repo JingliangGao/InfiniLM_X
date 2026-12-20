@@ -45,8 +45,8 @@ public:
         float alpha,
         infinilm::runtime::Tensor output) const;
 
-    // Local output feature count for dense projections (nullopt when packed
-    // layout needs a fresh output allocation).
+    // Plain and PackedNd projections expose a local width. AscendNz needs a
+    // fresh output allocation and returns nullopt.
     std::optional<size_t> local_output_features(const ParamsMap &params) const;
 
     std::vector<SplitParam> split_params(

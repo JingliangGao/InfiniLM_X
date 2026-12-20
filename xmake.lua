@@ -38,6 +38,12 @@ if is_mode("release") then
     set_optimize("fastest")
 end
 
+option("ascend-nz")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Use FRACTAL_NZ with an Ascend toolkit and an NZ-enabled InfiniOps SDK")
+option_end()
+
 option("cxx11-abi")
     set_default(nil)
     set_showmenu(true)
@@ -75,7 +81,11 @@ end
 if os.isdir(ASCEND_ROOT .. "/include") then
     add_includedirs(ASCEND_ROOT .. "/include")
     add_linkdirs(ASCEND_ROOT .. "/lib64")
-    add_defines("INFINILM_ENABLE_ASCEND_NZ")
+    if has_config("ascend-nz") then
+        add_defines("INFINILM_ENABLE_ASCEND_NZ")
+    end
+elseif has_config("ascend-nz") then
+    raise("--ascend-nz requires Ascend toolkit headers")
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")

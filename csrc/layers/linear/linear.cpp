@@ -85,6 +85,13 @@ infinilm::runtime::Tensor RowParallelLinear::forward(infinilm::runtime::Runtime 
     return BaseLinear::forward(runtime, input);
 }
 
+std::optional<size_t> RowParallelLinear::local_output_features() const {
+    if (tp_size_ > 1 && communicator_ != nullptr) {
+        return std::nullopt;
+    }
+    return BaseLinear::local_output_features();
+}
+
 infinilm::runtime::Tensor RowParallelLinear::forward_into(infinilm::runtime::Runtime &runtime,
                                                           infinilm::runtime::Tensor &input,
                                                           infinilm::runtime::Tensor &output) const {

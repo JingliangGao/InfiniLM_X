@@ -53,7 +53,7 @@ Tensor Embedding::forward_into(Runtime &runtime, const Tensor &indices, Tensor &
     }
     auto output_shape = indices->shape();
     output_shape.push_back(embedding_dim_);
-    if (!out || out->shape() != output_shape || out->dtype() != weights->dtype() || out->device() != runtime.device()) {
+    if (!out || out->shape() != output_shape || out->dtype() != weights->dtype() || out->device() != runtime.device() || !out->is_contiguous()) {
         out = Tensor::empty(runtime, output_shape, weights->dtype());
     }
     auto input = indices->contiguous(runtime);

@@ -3,7 +3,9 @@
 #include "../linear/dense.hpp"
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
+#ifdef INFINILM_ENABLE_ASCEND_NZ
 #include <base/trans_matmul_weight_nz.h>
+#endif
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -81,8 +83,6 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     auto input_contiguous = input->contiguous(runtime);
 
     if (current_layout == WeightLayout::AscendNz) {
-
-// checkout Ascend FRACTAL_NZ weight layout.  JingliangGao 2026/12/07
 #ifdef INFINILM_ENABLE_ASCEND_NZ
         auto output = infinilm::layers::linear::dense_projection_nz(
             runtime, input_contiguous, weight, bias_opt, alpha, output_dtype_);
@@ -116,7 +116,19 @@ infinilm::runtime::Tensor NoneQuantization::forward_into(
         bias_opt = params.at("bias");
     }
     const auto current_layout = weight_layout(weight);
-    if (current_layout == WeightLayout::AscendNz) {
+    if (current_layout == WeightLayout::AscendNz || !input || input->ndim() == 0
+        || !weight || weight->ndim() != 2 || !output->is_contiguous()
+        || output->device() != runtime.device() || output->ndim() != input->ndim()
+        || output->dtype() != output_dtype_.value_or(input->dtype())) {
+        return {};
+    }
+    const size_t last = input->ndim() - 1;
+    for (size_t i = 0; i < last; ++i) {
+        if (input->size(i) != output->size(i)) {
+            return {};
+        }
+    }
+    if (output->size(last) != weight->size(current_layout == WeightLayout::PackedNd ? 1 : 0)) {
         return {};
     }
     auto input_contiguous = input->contiguous(runtime);
@@ -192,7 +204,12 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
     }
     const auto weight_it = params.find("weight");
     auto self = std::const_pointer_cast<BaseQuantization>(shared_from_this());
-    infinilm::runtime::Tensor source, permuted, pending, padded, nz_weight;
+    infinilm::runtime::Tensor source, permuted, pending;
+#ifdef INFINILM_ENABLE_ASCEND_NZ
+    infinilm::runtime::Tensor padded, nz_weight;
+#else
+    (void)split_dim;
+#endif
     if (weight_it != params.end()) {
         source = weight_it->second;
         if (!source || source->device() != runtime.device()) {
@@ -205,6 +222,8 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             weight_it->second = pending;
             set_weight_layout(pending, WeightLayout::PackedNd);
 
+            // Keep PackedNd when the SDK does not provide the optional NZ operators.
+#ifdef INFINILM_ENABLE_ASCEND_NZ
             const auto dtype = pending->dtype();
             const bool dtype_eligible = dtype == infinilm::runtime::DataType::kFloat16
                                      || dtype == infinilm::runtime::DataType::kBFloat16;
@@ -216,8 +235,6 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
                 && dtype_eligible && output_eligible && pending->ndim() == 2
                 && packed_k % 16 == 0 && (packed_n % 16 == 0 || pad_eligible)) {
-
-#ifdef INFINILM_ENABLE_ASCEND_NZ
                 const infinilm::runtime::Tensor *conversion_source = &pending;
                 if (packed_n % 16 != 0) {
                     const size_t padded_n = (packed_n + 15) / 16 * 16;
@@ -234,12 +251,8 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
                 weight_it->second = nz_weight;
                 erase_weight_layout(pending);
                 set_weight_layout(nz_weight, WeightLayout::AscendNz, packed_n);
-#else
-                /* check Ascend FRACTAL_NZ weight layout. JingliangGao 2026/12/08/ */
-                throw std::runtime_error(
-                    "Ascend FRACTAL_NZ weight layout requires an Ascend build of InfiniOps");
-#endif
             }
+#endif
         } catch (...) {
             const auto failure = std::current_exception();
             try {

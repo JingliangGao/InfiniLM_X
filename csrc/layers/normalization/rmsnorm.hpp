@@ -66,7 +66,8 @@ public:
      * @param residual Residual tensor to add to input before normalization.
      *       Will be modified in-place to the sum of input and residual.
      * @param residual_scale Optional scalar applied after the addition and
-     *       before normalization/residual publication.
+     *       before normalization/residual publication. A null residual requests
+     *       plain RMSNorm and ignores this scale.
      *
      * The normalization is applied over the last dimension.
      * For example:

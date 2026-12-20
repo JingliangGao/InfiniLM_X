@@ -57,6 +57,10 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
     打包从同一前缀读取依赖；ELF 依赖检查需要 `readelf`。
     可选 Torch checkpoint 兼容路径需要安装 `torch-compat`。
 
+    Ascend 的预转置权重默认保留 PackedNd。若已安装 Ascend 工具包，且同一前缀中的
+    InfiniOps 支持 FRACTAL_NZ 权重转换和矩阵乘，可在 `xmake f` 时添加
+    `--ascend-nz=y`。更换 SDK 或选项后请重新配置和构建。
+
     可选启用 InfiniOps 算子自动调优。Runtime 创建时会读取以下环境变量；
     未启用时保持 InfiniOps 默认实现选择：
     ```bash
