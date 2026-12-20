@@ -322,11 +322,12 @@ def test_gemma4_backend_operator_profiles():
     mars = json.loads((docs / "ops_mars_gemma4.json").read_text(encoding="utf8"))
     metax = json.loads((docs / "ops_metax_gemma4.json").read_text(encoding="utf8"))
     assert mars.pop("flash_attn_with_kvcache") == {"implementations": [1]}
-    assert metax.pop("flash_attn_with_kvcache") == {"public_api_only": True}
+    assert metax.pop("flash_attn_with_kvcache") == {"implementations": [1]}
     assert mars == metax
 
 
-def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path):
+@pytest.mark.parametrize("device", ["mars", "metax"])
+def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path, device):
     import graph_stability as stability
     from workloads import Case
 
@@ -338,8 +339,11 @@ def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path):
         cache_len=64,
         mode="eager",
         rounds=2,
+        device=device,
     )
-    monkeypatch.setattr(stability, "free_memory", lambda: 123)
+    monkeypatch.setattr(
+        stability, "free_memory", lambda backend: 123 if backend == device else 0
+    )
     monkeypatch.setattr(
         stability,
         "Workloads",
@@ -359,7 +363,11 @@ def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path):
             if args.mode != "eager":
                 for mode, steps in [("eager", 1), (args.mode, count - 1)]:
                     entry = self.execution.setdefault(
-                        mode, {"steps": 0, "example": {"device_graph_segments": 1}}
+                        mode,
+                        {
+                            "steps": 0,
+                            "example": {"device_graph_segments": 1, "host_segments": 0},
+                        },
                     )
                     entry["steps"] += steps
                 if args.mode in ("device_graph", "host_replay"):
@@ -372,6 +380,7 @@ def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path):
         args.mode = mode
         stability.check(args, Runner())
     report = json.loads((tmp_path / "host_replay.json").read_text(encoding="utf8"))
+    assert report["device"] == device and report["free_bytes"] == [123, 123]
     assert report["cases"]["window"]["matches_capture"]
     assert report["cases"]["window"]["max_abs"] == 0.5
     with pytest.raises(AssertionError, match="repeat mismatch"):

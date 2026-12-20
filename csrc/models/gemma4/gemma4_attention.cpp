@@ -400,10 +400,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         }
     }
 
-    // Mars registers slot 1 only when built with hcFlashAttn. Keep segmented
-    // attention for other devices and layouts, including ordinary eager calls.
+    // Single-row plans are restricted to Mars and MetaX. On those backends
+    // slot 1 is registered only when the native KV decode provider is linked.
     if ((runtime.isGraphRecording() || attn_meta.static_decode_recordable)
-        && runtime.device().type() == infinilm::runtime::Device::Type::kMars
         && q_reshaped->dtype() == infinilm::runtime::DataType::kBFloat16
         && (head_dim_ == 256 || head_dim_ == 512) && seq_len == 1 && kv_cache->size(1) == 1
         && !k_to_cache && attn_meta.total_sequence_lengths) {

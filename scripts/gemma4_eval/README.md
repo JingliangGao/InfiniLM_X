@@ -34,7 +34,11 @@ InfiniLM creates host input tensors via `from_list` before transfer. Rebuild
 InfiniLM after changing InfiniRT because its headers select enabled devices
 at compile time. Install all components into the same prefix.
 
-MetaX uses `docs/ops_metax_gemma4.json` with segmented graph replay.
+MetaX uses `docs/ops_metax_gemma4.json`. Add `-DINFINIOPS_METAX_MC_FLASH=ON`
+to the InfiniOps build for native BF16 single-row decode with mcFlashAttn.
+See [C550 build and replay checks](../../docs/gemma4_graph_decode.md#metax-c550-原生-mcflashattn).
+Run `graph_stability.py` with `--device metax` for MACA. Native FA changes
+BF16 reduction order and may change generated tokens. Keep it opt-in.
 Mars uses `docs/ops_mars_gemma4.json`. Add `-DINFINIOPS_MARS_HC_FLASH=ON`
 to enable native BF16 decode attention with hcFlashAttn. The default is
 segmented replay. Rebuild and restart the process when switching providers.
