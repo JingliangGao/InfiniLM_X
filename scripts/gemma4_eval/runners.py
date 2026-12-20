@@ -17,6 +17,7 @@ class NativeRunner:
         tp,
         cache_len,
         *,
+        graph=False,
         pre_transpose=False,
         weight_load_mode="async",
     ):
@@ -34,10 +35,20 @@ class NativeRunner:
             attn_backend="default",
             pre_transpose=pre_transpose,
             weight_load_mode=weight_load_mode,
-            enable_graph=False,
+            enable_graph=graph,
             enable_prefix_caching=False,
         )
+        self.execution = {}
+        if graph:
+            self.llm.engine.model_runner.model_engine._execution_observer = (
+                self._record_step
+            )
         self.load_ms = (time.perf_counter() - start) * 1000
+
+    def _record_step(self, report):
+        mode = report["mode"]
+        entry = self.execution.setdefault(mode, {"steps": 0, "example": report})
+        entry["steps"] += 1
 
     @property
     def tokenizer(self):

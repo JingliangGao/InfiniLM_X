@@ -1,21 +1,52 @@
 #include "gemma4_attention.hpp"
 
 #include "../../execution/optional_fusion.hpp"
+#include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "../models_registry.hpp"
+#include "gemma4_segmented_decode.hpp"
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <algorithm>
+#include <base/flash_attn_with_kvcache.h>
+#include <base/reshape_and_cache_flash.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace infinilm::models::gemma4 {
 namespace {
+
+// Static graph preparation validates a single physical cache row. Expose its
+// [1,H,S,D] storage as a strided [1,S,H,D] page without copying or rotating it.
+void submit_decode_kv(infinilm::runtime::Runtime &runtime,
+                      const infinilm::runtime::Tensor &key,
+                      const infinilm::runtime::Tensor &value,
+                      const infinilm::runtime::Tensor &slots,
+                      const infinilm::runtime::Tensor &k_cache,
+                      const infinilm::runtime::Tensor &v_cache) {
+    using infinilm::runtime::DataType;
+    if (!slots || slots->ndim() != 1 || slots->size(0) != 1
+        || slots->dtype() != DataType::kInt64 || !slots->is_contiguous()) {
+        throw std::invalid_argument("Gemma4 decode requires one contiguous int64 KV slot");
+    }
+    auto kc = k_cache->permute({0, 2, 1, 3});
+    auto vc = v_cache->permute({0, 2, 1, 3});
+    auto k = key->squeeze(1);
+    auto v = value->squeeze(1);
+    const auto config = infinilm::execution::paged_cache_checks::validate(runtime, kc, vc, k, v, slots);
+    // Same unused scale descriptors as StaticAttention in unquantized auto mode.
+    const infini::ops::Tensor scale{nullptr, {1}, DataType::kFloat32, runtime.device()};
+    infinilm::execution::submit<infini::ops::ReshapeAndCacheFlash>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, config.value(),
+        k, v, slots, scale, scale, std::string{"auto"}, kc, vc);
+    INFINILM_TRACE_OP(PagedCaching, kc);
+}
 
 size_t read_sequence_length(infinilm::runtime::Runtime &runtime,
                             const std::optional<size_t> &snapshot,
@@ -263,10 +294,13 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     if (attention_backend_ != infinilm::backends::AttentionBackend::STATIC_ATTN) {
         throw std::runtime_error("Gemma4Attention currently supports STATIC_ATTN (--attn=default)");
     }
-    if (runtime.isGraphRecording()) {
-        throw std::runtime_error("Gemma4Attention does not support graph recording");
+    const bool recording = runtime.isGraphRecording();
+    const auto dev_type = runtime.device().type();
+    using DeviceType = infinilm::runtime::Device::Type;
+    const bool device_graph = dev_type == DeviceType::kMars || dev_type == DeviceType::kMetax;
+    if (!hidden_states || hidden_states->ndim() != 3) {
+        throw std::invalid_argument("Gemma4 attention requires [batch, sequence, hidden] input.");
     }
-
     const auto shape = hidden_states->shape();
     const size_t batch_size = shape[0];
     const size_t seq_len = shape[1];
@@ -372,8 +406,16 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto k_cache_layer = cache_view->narrow({{0, 0, 1}})->squeeze(0); // [B, H_kv, max_len, head_dim]
     auto v_cache_layer = cache_view->narrow({{0, 1, 1}})->squeeze(0);
 
+    const bool graph_decode = device_graph && (recording || attn_meta.static_decode_recordable)
+                           && decode_single && kv_cache->size(1) == 1 && vision_spans.empty()
+                           && q_raw->dtype() == infinilm::runtime::DataType::kBFloat16;
+    if (recording && (!graph_decode || !attn_meta.replay_past_length)) {
+        throw std::invalid_argument("Gemma4 graph requires single-row BF16 decode metadata on Mars or MetaX.");
+    }
+    const bool slot_writer = graph_decode
+                          && !infini::ops::ReshapeAndCacheFlash::active_implementation_indices(dev_type).empty();
     infinilm::runtime::Tensor q_reshaped;
-    const auto dev_type = runtime.device().type();
+    infinilm::runtime::Tensor pending_key, pending_value;
 // Older experimental providers placed writable caches before the attributes
 // and omitted release-mode bounds checks. Retain the standard path for them.
 #if defined(INFINI_OPS_FUSED_QKV_NORM_ROPE_CACHE_OUTPUTS_LAST)
@@ -420,13 +462,56 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
                 static_cast<float>(rms_norm_eps_), v_normed_flat);
             INFINILM_TRACE_OP(RMSNorm, v_normed_flat);
             auto v_reshaped = v_normed_flat->view({batch_size, seq_len, num_kv_heads_, head_dim_});
-            auto k_to_cache = k_reshaped->permute({0, 2, 1, 3});
-            auto v_to_cache = v_reshaped->permute({0, 2, 1, 3});
-            auto k_dst = k_cache_layer->narrow({{2, cache_pos, seq_len}});
-            auto v_dst = v_cache_layer->narrow({{2, cache_pos, seq_len}});
-            infinilm::execution::submit<infini::ops::Copy>(runtime, copy_config_, k_to_cache, false, k_dst);
-            infinilm::execution::submit<infini::ops::Copy>(runtime, copy_config_, v_to_cache, false, v_dst);
+            if (slot_writer) {
+                if (!attn_meta.slot_mapping) {
+                    throw std::invalid_argument("Gemma4 graph decode needs a physical KV slot.");
+                }
+                submit_decode_kv(runtime, k_reshaped, v_reshaped, *attn_meta.slot_mapping, k_cache_layer, v_cache_layer);
+            } else {
+                auto key = k_reshaped->permute({0, 2, 1, 3});
+                auto value = v_reshaped->permute({0, 2, 1, 3});
+                if (recording) {
+                    // The segmented path writes at the validated replay cursor, never at the captured slot.
+                    pending_key = key;
+                    pending_value = value;
+                } else {
+                    auto k_dst = k_cache_layer->narrow({{2, cache_pos, seq_len}});
+                    auto v_dst = v_cache_layer->narrow({{2, cache_pos, seq_len}});
+                    infinilm::execution::submit<infini::ops::Copy>(runtime, copy_config_, key, false, k_dst);
+                    infinilm::execution::submit<infini::ops::Copy>(runtime, copy_config_, value, false, v_dst);
+                }
+            }
         }
+    }
+
+    // Use the registered Mars static kernel only after the device slot write.
+    if (slot_writer && dev_type == DeviceType::kMars && (head_dim_ == 256 || head_dim_ == 512)
+        && attn_meta.total_sequence_lengths) {
+        constexpr size_t static_decode = 1;
+        const auto indices = infini::ops::FlashAttnWithKvcache::active_implementation_indices(runtime.device().type());
+        if (std::find(indices.begin(), indices.end(), static_decode) != indices.end()) {
+            auto output = infinilm::runtime::Tensor::empty(runtime, q_reshaped->shape(), q_reshaped->dtype());
+            infini::ops::Config cfg;
+            cfg.set_implementation_index(static_decode);
+            const std::optional<infinilm::runtime::Tensor> none;
+            // FlashAttention counts positions to the left, excluding the current token.
+            const int64_t left = is_sliding_ && sliding_window_ ? static_cast<int64_t>(sliding_window_) - 1 : -1;
+            infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly, cfg, q_reshaped,
+                k_cache_layer->permute({0, 2, 1, 3}), v_cache_layer->permute({0, 2, 1, 3}),
+                none, none, none, none, attn_meta.total_sequence_lengths, none, none, none, none,
+                std::optional<double>{1.0}, true, std::vector<int64_t>{left, -1}, 0.0, true,
+                int64_t{0}, false, output, none);
+            auto flat = output->view({1, 1, num_heads_ * head_dim_});
+            return o_proj_->forward(runtime, flat);
+        }
+    }
+
+    if (recording) {
+        auto flat = record_segmented_decode(
+            runtime, attn_meta.replay_past_length, q_reshaped, k_cache_layer, v_cache_layer,
+            pending_key, pending_value, is_sliding_ ? sliding_window_ : 0, gemm_config_);
+        return o_proj_->forward(runtime, flat);
     }
 
     // 4. Slice active KV window

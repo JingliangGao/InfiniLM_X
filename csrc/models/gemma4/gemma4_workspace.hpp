@@ -17,15 +17,17 @@ public:
         for (const auto dim : shape) {
             needed *= dim;
         }
-        if (needed == 0) {
+        // Captured addresses belong to the plan. Eager scratch may be reused
+        // or grown by the next request, so keep it separate from the graph.
+        if (needed == 0 || runtime.isGraphRecording()) {
             return infinilm::runtime::Tensor::empty(runtime, shape, dtype);
         }
         const bool reusable = storage_ && storage_->dtype() == dtype
-                              && storage_->device() == runtime.device();
+                           && storage_->device() == runtime.device();
         if (!reusable || storage_->numel() < needed) {
             const size_t capacity = reusable && storage_->numel() > 0
-                                        ? std::max(needed, storage_->numel() * 2)
-                                        : needed;
+                                      ? std::max(needed, storage_->numel() * 2)
+                                      : needed;
             storage_ = infinilm::runtime::Tensor::empty(runtime, {capacity}, dtype);
         }
         return storage_->narrow({{0, 0, needed}})->view(shape);
@@ -55,4 +57,4 @@ infinilm::runtime::Tensor linear_forward_reuse(
     return layer.forward(runtime, input);
 }
 
-}  // namespace infinilm::models::gemma4
+} // namespace infinilm::models::gemma4

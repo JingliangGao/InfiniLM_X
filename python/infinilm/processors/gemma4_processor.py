@@ -15,11 +15,13 @@ class Gemma4Processor(BasicLLMProcessor):
         self.audio_features_dtype = None
         self.image_token_id = 258880
         self.audio_token_id = 258881
+        self.supports_audio = False
 
         config_path = os.path.join(model_dir_path, "config.json")
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
+            self.supports_audio = isinstance(cfg.get("audio_config"), dict)
             self.image_token_id = int(cfg.get("image_token_id", 258880))
             self.audio_token_id = int(cfg.get("audio_token_id", 258881))
             import torch
@@ -48,6 +50,7 @@ class Gemma4Processor(BasicLLMProcessor):
             self.tokenizer = self.processor.tokenizer
         except Exception:
             self.processor = None
+            self.supports_audio = False
             self.tokenizer = AutoTokenizer.from_pretrained(
                 model_dir_path, trust_remote_code=True
             )
@@ -144,6 +147,10 @@ class Gemma4Processor(BasicLLMProcessor):
         if not images and not videos and not audios:
             return self.tokenizer(
                 prompt, return_tensors=return_tensors, add_special_tokens=False
+            )
+        if audios and not self.supports_audio:
+            raise NotImplementedError(
+                "This Gemma 4 checkpoint does not support audio input."
             )
         if videos:
             raise NotImplementedError(

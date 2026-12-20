@@ -16,7 +16,7 @@ const nlohmann::json &resolve_text_json(const nlohmann::json &root) {
 template <typename T>
 T get_required(const nlohmann::json &obj, const char *key, const char *ctx) {
     if (!obj.contains(key) || obj.at(key).is_null()) {
-        throw std::invalid_argument(std::string("Gemma4 config missing required key '") + key + "' in " + ctx);
+        throw std::invalid_argument(std::string("Gemma4 config missing required key `") + key + "` in `" + ctx + "`");
     }
     return obj.at(key).get<T>();
 }
@@ -54,7 +54,7 @@ Gemma4RopeParams parse_rope_params(const nlohmann::json &text_json, const char *
         out.factor = get_optional<double>(*entry, "factor", out.factor);
     }
     if (out.theta <= 0.0 || out.factor <= 0.0 || out.partial_rotary_factor <= 0.0 || out.partial_rotary_factor > 1.0) {
-        throw std::invalid_argument(std::string("Gemma4 invalid rope_parameters for ") + layer_type_key);
+        throw std::invalid_argument(std::string("Gemma4 invalid `rope_parameters` for ") + layer_type_key);
     }
     return out;
 }
@@ -79,7 +79,7 @@ size_t Gemma4TextConfigData::kv_source_layer(size_t layer_idx) const {
             return j;
         }
     }
-    throw std::invalid_argument("Gemma4 KV shared layer has no preceding layer of matching layer_type");
+    throw std::invalid_argument("Gemma4 KV shared layer has no preceding layer of matching `layer_type`");
 }
 
 size_t Gemma4TextConfigData::layer_head_dim(size_t layer_idx) const {
@@ -125,27 +125,30 @@ Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfi
     cfg.attention_bias = get_optional<bool>(text, "attention_bias", false);
 
     if (cfg.head_dim == 0 || cfg.head_dim % 2 != 0 || cfg.global_head_dim == 0 || cfg.global_head_dim % 2 != 0) {
-        throw std::invalid_argument("Gemma4 head_dim and global_head_dim must be positive and even");
+        throw std::invalid_argument("Gemma4 `head_dim` and `global_head_dim` must be positive and even");
+    }
+    if (cfg.num_global_key_value_heads == 0) {
+        throw std::invalid_argument("Gemma4 `num_global_key_value_heads` must be positive");
     }
     if (cfg.num_attention_heads % cfg.num_key_value_heads != 0
         || cfg.num_attention_heads % cfg.num_global_key_value_heads != 0) {
-        throw std::invalid_argument("Gemma4 num_attention_heads must be divisible by KV heads");
+        throw std::invalid_argument("Gemma4 `num_attention_heads` must be divisible by KV heads");
     }
 
     cfg.layer_types = get_required<std::vector<std::string>>(text, "layer_types", "text_config");
     if (cfg.layer_types.size() != cfg.num_hidden_layers) {
-        throw std::invalid_argument("Gemma4 layer_types length must equal num_hidden_layers");
+        throw std::invalid_argument("Gemma4 `layer_types` length must equal `num_hidden_layers`");
     }
     for (const auto &lt : cfg.layer_types) {
         if (lt != "sliding_attention" && lt != "full_attention") {
-            throw std::invalid_argument("Gemma4 unsupported layer_type: " + lt);
+            throw std::invalid_argument("Gemma4 unsupported `layer_type`: " + lt);
         }
     }
 
     cfg.sliding_window = get_optional<size_t>(text, "sliding_window", 512);
     cfg.num_kv_shared_layers = get_optional<size_t>(text, "num_kv_shared_layers", 0);
     if (cfg.num_kv_shared_layers >= cfg.num_hidden_layers) {
-        throw std::invalid_argument("Gemma4 num_kv_shared_layers must be less than num_hidden_layers");
+        throw std::invalid_argument("Gemma4 `num_kv_shared_layers` must be less than `num_hidden_layers`");
     }
     cfg.first_kv_shared_layer_idx = cfg.num_hidden_layers - cfg.num_kv_shared_layers;
     for (size_t i = cfg.first_kv_shared_layer_idx; i < cfg.num_hidden_layers; ++i) {
@@ -168,7 +171,7 @@ Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfi
         if (cfg.num_experts == 0 || cfg.top_k_experts == 0 || cfg.moe_intermediate_size == 0
             || cfg.top_k_experts > cfg.num_experts) {
             throw std::invalid_argument(
-                "Gemma4 MoE requires positive num_experts, top_k_experts (<= num_experts), and moe_intermediate_size");
+                "Gemma4 MoE requires positive `num_experts`, `top_k_experts` (<= `num_experts`), and `moe_intermediate_size`");
         }
     }
     cfg.final_logit_softcapping = get_optional<double>(text, "final_logit_softcapping", 0.0);
@@ -188,7 +191,7 @@ Gemma4TextConfigData parse_gemma4_text_config(const infinilm::config::ModelConfi
     } else if (root.contains("torch_dtype") && root["torch_dtype"].is_string()) {
         dtype_str = root["torch_dtype"].get<std::string>();
     } else {
-        throw std::invalid_argument("Gemma4 config missing dtype/torch_dtype");
+        throw std::invalid_argument("Gemma4 config missing `dtype`/`torch_dtype`");
     }
     cfg.dtype = parse_dtype(dtype_str);
 
@@ -210,6 +213,9 @@ Gemma4VisionConfigData parse_gemma4_vision_config(const infinilm::config::ModelC
     vcfg.num_hidden_layers = get_required<size_t>(vc, "num_hidden_layers", "vision_config");
     vcfg.num_attention_heads = get_required<size_t>(vc, "num_attention_heads", "vision_config");
     vcfg.num_key_value_heads = get_optional<size_t>(vc, "num_key_value_heads", vcfg.num_attention_heads);
+    if (vcfg.num_attention_heads == 0) {
+        throw std::invalid_argument("Gemma4 `vision_config`.`num_attention_heads` must be positive");
+    }
     vcfg.head_dim = get_optional<size_t>(vc, "head_dim", vcfg.hidden_size / vcfg.num_attention_heads);
     vcfg.patch_size = get_optional<size_t>(vc, "patch_size", 16);
     vcfg.pooling_kernel_size = get_optional<size_t>(vc, "pooling_kernel_size", 3);
@@ -223,11 +229,11 @@ Gemma4VisionConfigData parse_gemma4_vision_config(const infinilm::config::ModelC
     }
 
     if (vcfg.hidden_size == 0 || vcfg.intermediate_size == 0 || vcfg.num_hidden_layers == 0
-        || vcfg.num_attention_heads == 0 || vcfg.num_key_value_heads == 0
+        || vcfg.num_key_value_heads == 0
         || vcfg.num_attention_heads % vcfg.num_key_value_heads != 0
         || vcfg.head_dim == 0 || vcfg.head_dim % 4 != 0
         || vcfg.patch_size == 0 || vcfg.pooling_kernel_size == 0) {
-        throw std::invalid_argument("Gemma4 vision_config has invalid dimensions");
+        throw std::invalid_argument("Gemma4 `vision_config` has invalid dimensions");
     }
 
     std::string dtype_str;
@@ -274,7 +280,7 @@ Gemma4AudioConfigData parse_gemma4_audio_config(const infinilm::config::ModelCon
         || acfg.input_feat_size == 0
         || acfg.subsampling_conv_channels.size() != 2
         || acfg.attention_chunk_size == 0 || acfg.attention_context_left == 0) {
-        throw std::invalid_argument("Gemma4 audio_config has invalid dimensions");
+        throw std::invalid_argument("Gemma4 `audio_config` has invalid dimensions");
     }
 
     std::string dtype_str;
@@ -298,7 +304,7 @@ std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_model_config(
     }
     const std::string model_type = model_config->get<std::string>("model_type");
     if (model_type != "gemma4") {
-        throw std::runtime_error("create_gemma4_model_config: model_type is not gemma4");
+        throw std::runtime_error("`create_gemma4_model_config` requires `model_type` to be `gemma4`");
     }
 
     const Gemma4TextConfigData cfg = parse_gemma4_text_config(*model_config);

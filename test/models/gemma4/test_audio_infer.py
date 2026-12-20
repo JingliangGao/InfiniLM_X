@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from infinilm.llm.llm import LLM, SamplingParams
 
+DEVICE = os.environ.get("GEMMA4_DEVICE", "metax")
 DEFAULT_E2B_DIR = "/data/models/gemma-4-E2B-it"
 DEFAULT_MANIFEST = "/data/eval_gemma4/assets/media_manifest.json"
 
@@ -35,7 +36,7 @@ def test_gemma4_e2b_fixed_2_audios():
 
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         max_batch_size=1,
         max_cache_len=4096,
@@ -103,7 +104,7 @@ def test_gemma4_e2b_audio_zero_cpu_fallback():
     env["INFINI_OPS_TRACE_CALLS"] = "1"
     probe = f"""
 from infinilm.llm.llm import LLM, SamplingParams
-llm = LLM(model_path={str(model_dir)!r}, device="metax", cache_type="static", max_batch_size=1, max_cache_len=1024, max_tokens=8, temperature=0.0, top_k=1)
+llm = LLM(model_path={str(model_dir)!r}, device={DEVICE!r}, cache_type="static", max_batch_size=1, max_cache_len=1024, max_tokens=8, temperature=0.0, top_k=1)
 try:
     out = llm.chat(
         messages=[[{{
@@ -127,9 +128,12 @@ finally:
         text=True,
         check=True,
     )
-    devs = {
-        json.loads(line[len("[INFINI_OPS_TRACE_CALLS] ") :])["device_type"]
+    records = [
+        json.loads(line[len("[INFINI_OPS_TRACE_CALLS] ") :])
         for line in proc.stderr.splitlines()
         if line.startswith("[INFINI_OPS_TRACE_CALLS] ")
-    }
-    assert devs == {"metax"}, f"Unexpected execution devices for E2B audio: {devs}"
+    ]
+    devs = {record["device_type"] for record in records}
+    assert devs == {DEVICE}, f"Unexpected execution devices for E2B audio: {devs}"
+    names = {record["operator_name"] for record in records}
+    assert {"Cast", "Softplus", "Clip"} <= names

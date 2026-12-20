@@ -308,6 +308,21 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
     return {logits, hidden_states};
 }
 
+std::vector<size_t> Gemma4ForConditionalGeneration::single_row_decode_layout() const {
+    using Device = infinilm::runtime::Device;
+    const auto device = model_->embed_tokens_weight()->device().type();
+    if ((device != Device::Type::kMars && device != Device::Type::kMetax)
+        || cfg_.dtype != infinilm::runtime::DataType::kBFloat16
+        || cfg_.enable_moe_block || tp_size_ != 1 || pp_size_ != 1) {
+        return {};
+    }
+    std::vector<size_t> dims(cfg_.num_hidden_layers, 0);
+    for (size_t i = 0; i < cfg_.first_kv_shared_layer_idx; ++i) {
+        dims[i] = cfg_.layer_head_dim(i);
+    }
+    return dims;
+}
+
 void Gemma4ForConditionalGeneration::reset_cache(
     const infinilm::cache::CacheConfig *cache_config,
     infinilm::global_state::ForwardContext &forward_context,

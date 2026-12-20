@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from infinilm.llm.llm import LLM, SamplingParams
 
+DEVICE = os.environ.get("GEMMA4_DEVICE", "metax")
 DEFAULT_E2B_DIR = "/data/models/gemma-4-E2B-it"
 DEFAULT_E4B_DIR = "/data/models/gemma-4-E4B-it"
 DEFAULT_PROMPTS_JSON = "/data/eval_gemma4/assets/text_prompts.json"
@@ -35,7 +36,7 @@ def test_gemma4_e2b_text_single_prompt(cache_capacity):
 
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         static_cache_capacity=cache_capacity,
         max_cache_len=128,
@@ -96,7 +97,7 @@ def test_gemma4_e2b_fixed_20_text_prompts():
     prompts = json.loads(prompts_path.read_text(encoding="utf-8"))["prompts"]
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         max_batch_size=1,
         max_tokens=256,
@@ -137,7 +138,7 @@ def test_gemma4_e2b_text_zero_cpu_fallback():
     env["INFINI_OPS_TRACE_CALLS"] = "1"
     probe = f"""
 from infinilm.llm.llm import LLM, SamplingParams
-llm = LLM(model_path={str(model_dir)!r}, device="metax", cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
+llm = LLM(model_path={str(model_dir)!r}, device={DEVICE!r}, cache_type="static", max_batch_size=1, max_cache_len=256, max_tokens=8, temperature=0.0, top_k=1)
 try:
     out = llm.chat(messages=[[{{"role": "user", "content": "What is 2 + 2?"}}]], sampling_params=SamplingParams(max_tokens=4, temperature=0.0, top_k=1), use_tqdm=False)
     assert len(out[0].outputs[0].text.strip()) > 0
@@ -156,7 +157,7 @@ finally:
         for line in proc.stderr.splitlines()
         if line.startswith("[INFINI_OPS_TRACE_CALLS] ")
     }
-    assert devs == {"metax"}, f"Unexpected execution devices for E2B text: {devs}"
+    assert devs == {DEVICE}, f"Unexpected execution devices for E2B text: {devs}"
 
 
 def test_gemma4_e4b_text_single_prompt():
@@ -169,7 +170,7 @@ def test_gemma4_e4b_text_single_prompt():
 
     llm = LLM(
         model_path=str(model_dir),
-        device="metax",
+        device=DEVICE,
         cache_type="static",
         max_batch_size=1,
         max_cache_len=512,

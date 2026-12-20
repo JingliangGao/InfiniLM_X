@@ -24,7 +24,7 @@ size_t require_static_graph_local_cache(
     size_t cache_capacity,
     const infinilm::global_state::ForwardContext &forward_context,
     infinilm::runtime::DataType expected_dtype,
-    size_t expected_head_dim,
+    const std::vector<size_t> &head_dims,
     size_t expected_page_size) {
     // Model/config eligibility is uniform across ranks. Once eligible, a
     // malformed local cache or recurrent state must fail the worker so its
@@ -32,15 +32,15 @@ size_t require_static_graph_local_cache(
     if (forward_context.runtime != &runtime) {
         throw std::invalid_argument("static graph requires its local ForwardContext Runtime");
     }
-    const auto views = infinilm::engine::static_prepare_views(
-        runtime, forward_context);
-    (void)views;
-    const auto &kv_cache_vec = forward_context.kv_cache_vec;
-    for (const auto &kv_cache : kv_cache_vec) {
+    (void)infinilm::engine::static_prepare_views(
+        runtime, forward_context, head_dims);
+    for (const auto &kv_cache : forward_context.kv_cache_vec) {
+        if (!kv_cache) {
+            continue; // Validated non-owning layer.
+        }
         if (kv_cache->size(1) != cache_capacity
             || kv_cache->size(3) != expected_page_size
-            || kv_cache->dtype() != expected_dtype
-            || kv_cache->size(4) != expected_head_dim) {
+            || kv_cache->dtype() != expected_dtype) {
             throw std::invalid_argument("static graph requires matching local KV layouts");
         }
     }
@@ -65,13 +65,22 @@ void StaticBatchingCompiler::compile() {
 
     const size_t cache_capacity = static_config->max_batch_size();
     const auto &model_config = model_->get_model_config();
-    if (!model_->supports_kv_only_prepare()) {
+    auto head_dims = model_->single_row_decode_layout();
+    const bool single_row = !head_dims.empty();
+    if (single_row && cache_capacity != 1) {
+        skip_unavailable_prepare("single-row static decode requires cache capacity one");
+        return;
+    }
+    if (!single_row && !model_->supports_kv_only_prepare()) {
         skip_unavailable_prepare("static graph prepare cannot restore this model's state");
         return;
     }
+    if (!single_row) {
+        head_dims.assign(forward_context_.kv_cache_vec.size(), model_config->get_head_dim());
+    }
     const size_t cache_page_size = require_static_graph_local_cache(
         runtime_, cache_capacity, forward_context_, model_config->get_kv_cache_dtype(),
-        model_config->get_head_dim(),
+        head_dims,
         static_graph_configured_page_size(*static_config, *model_config));
     const bool uses_target_hidden_states = model_config
                                         && model_config->get_or<std::string>("model_type", "") == "minicpm_eagle";
@@ -83,7 +92,7 @@ void StaticBatchingCompiler::compile() {
     for (size_t b : batches) {
         bool recordable = true;
         PrepareStateGuard prepare_state{
-            runtime_, forward_context_, static_prepare_views(runtime_, forward_context_)};
+            runtime_, forward_context_, static_prepare_views(runtime_, forward_context_, head_dims)};
         InfinilmModel::Input input;
         try {
             input.input_ids = infinilm::runtime::Tensor::empty(runtime_, {b, 1}, infinilm::runtime::DataType::kInt64);
@@ -134,6 +143,8 @@ void StaticBatchingCompiler::compile() {
                 continue;
             }
 
+            auto past = single_row ? std::make_shared<size_t>(0) : nullptr;
+            forward_context_.attn_metadata.replay_past_length = past;
             GraphRecordingGuard recording{runtime_};
             auto output = model_->forward(input, forward_context_);
             auto graph = recording.finish();
@@ -143,7 +154,7 @@ void StaticBatchingCompiler::compile() {
 
             prepare_state.restore();
             candidate[std::make_tuple(b, 1)] = CompiledResult{
-                std::move(input), std::make_tuple(graph, shared_output), std::move(metadata)};
+                std::move(input), std::make_tuple(graph, shared_output), std::move(metadata), std::move(past)};
         } catch (...) {
             try {
                 runtime_.syncStream();
@@ -166,6 +177,9 @@ StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
         if (result == compiled_map_.end()) {
             return std::make_tuple(nullptr, nullptr);
         } else {
+            if (result->second.replay_past_length && (input.pixel_values || input.image_bound || input.tgt_sizes || input.image_grid_thw || input.image_req_ids || input.visual_token_ranges)) {
+                return std::make_tuple(nullptr, nullptr);
+            }
             auto &graph_input = result->second.input;
             const auto copy_source_device_allowed = [this](const infinilm::runtime::Tensor &source) {
                 return source && (source->device() == runtime_.device() || source->device().type() == infinilm::runtime::Device::Type::kCpu);
@@ -226,6 +240,9 @@ StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
                     runtime_, input.target_hidden_states.value());
             }
 
+            if (auto &past = result->second.replay_past_length) {
+                *past = static_cast<size_t>(*reinterpret_cast<const int32_t *>(input.past_sequence_lengths.value()->data()));
+            }
             auto graph = std::get<0>(result->second.compiled);
             const auto &compiled_output = std::get<1>(result->second.compiled);
             auto shared_output = resume_output(*compiled_output);

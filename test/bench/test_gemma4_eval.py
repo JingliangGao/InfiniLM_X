@@ -165,6 +165,8 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
             str(tmp_path),
             "--model",
             str(tmp_path / "same model"),
+            "--device",
+            "mars",
             "--tp",
             "2",
             "--modality",
@@ -172,6 +174,7 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
             "--hf-device-map",
             "balanced",
             "--require-clean-trace",
+            "--require-benchmark-lengths",
             "--require-token-match",
         ],
     )
@@ -186,7 +189,11 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     monkeypatch.setattr(benchmark.subprocess, "run", run)
     assert benchmark.main() == 1
     assert list(calls) == ["performance", "trace", "capture", "reference", "compare"]
+    for mode in ("performance", "trace", "capture"):
+        assert calls[mode][calls[mode].index("--device") + 1] == "mars"
     assert calls["capture"][calls["capture"].index("--tp") + 1] == "2"
+    assert "--require-benchmark-lengths" in calls["performance"]
+    assert "--require-benchmark-lengths" not in calls["trace"]
     assert "--require-clean-trace" in calls["trace"]
     assert "--require-token-match" in calls["compare"]
     assert str(result_dir / "capture") in calls["compare"]
@@ -195,3 +202,177 @@ def test_suite_applies_shared_config_and_reports_trace_failure(
     outcomes = json.loads((result_dir / "suite.json").read_text(encoding="utf-8"))
     assert outcomes["exit_codes"]["trace"] == 1
     assert outcomes["exit_codes"]["compare"] == 0
+
+
+@pytest.mark.parametrize(
+    "lengths, expected", [([1871, 2048], False), ([2048, 2048], True)]
+)
+def test_text_length_checks_every_measured_run(benchmark, lengths, expected):
+    from workloads import Case
+
+    counts = iter(lengths)
+    config = dict(
+        batch_size=1,
+        temperature=0,
+        top_k=1,
+        ignore_eos=True,
+        output_tokens=128,
+        warmup_runs=0,
+        measured_runs=2,
+    )
+    workloads = SimpleNamespace(
+        config={"text": config},
+        performance_case=lambda *_: Case("text-fixed", "text", "test"),
+    )
+    runner = SimpleNamespace(
+        tokenizer=None,
+        run=lambda *args, **kwargs: dict(
+            input_ids=[1] * next(counts),
+            token_ids=[2] * 128,
+            metrics={"input_tokens": 1},
+        ),
+    )
+    report = benchmark.performance(runner, workloads, ["text"])[0]
+    assert report["competition_length_match"] is expected
+
+
+def test_strict_compare_rejects_prompt_mismatch(benchmark, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "compare",
+            "--capture-dir",
+            str(tmp_path),
+            "--reference-dir",
+            str(tmp_path),
+            "--output",
+            str(tmp_path),
+            "--require-token-match",
+        ],
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "compare_cases",
+        lambda *_: dict(prompt_id_matches=0, sequence_matches=1, cases=[{}]),
+    )
+    assert benchmark.main() == 1
+
+
+def test_graph_option_tracks_actual_execution(benchmark, monkeypatch, tmp_path):
+    argv = [
+        "run.py",
+        "suite",
+        "--output",
+        str(tmp_path),
+        "--model",
+        str(tmp_path),
+        "--eval-root",
+        str(tmp_path),
+        "--device",
+        "mars",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = benchmark.parse_args()
+    assert not args.graph
+    argv.append("--graph")
+    args = benchmark.parse_args()
+    for mode in ("performance", "capture", "trace", "_trace_worker"):
+        assert "--graph" in benchmark.model_command(args, mode, tmp_path)
+    assert "--graph" not in benchmark.model_command(args, "reference", tmp_path)
+
+    runner = benchmark.NativeRunner.__new__(benchmark.NativeRunner)
+    runner.execution = {}
+    for mode in ("eager", "mixed_graph", "mixed_graph", "host_replay"):
+        runner._record_step({"mode": mode})
+    assert {key: value["steps"] for key, value in runner.execution.items()} == {
+        "eager": 1,
+        "mixed_graph": 2,
+        "host_replay": 1,
+    }
+
+
+@pytest.mark.parametrize("down", ["b16gemvt_kernel", "b16gemvt_wave_kernel"])
+def test_mars_down_projection_profile(benchmark, down):
+    from mars_decode_profile import classify
+
+    names = ["gemvt"]  # PLE input
+    for layer in range(42):
+        dim = 512 if layer % 6 == 5 else 256
+        names.extend(
+            [
+                "gemvt",
+                f"flash_fwd_traits<{dim},",
+                f"flash_fwd_combine_traits<{dim},",
+                "gemvt",
+            ]
+        )
+        names.extend(["gemvt", "Gelutanh", "MulKernel", down])
+        names.extend(["gemvt", "Gelutanh", "MulKernel", "gemvt"])
+    names.append("gemvt")
+    labels = list(classify([{"name": n} for n in names], 42, True))
+    assert labels.count("MLP down") == labels.count("PLE down") == 42
+    assert labels.count("QKV/O") == 84
+    assert labels[-1] == "LM head"
+
+
+def test_gemma4_backend_operator_profiles():
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    mars = json.loads((docs / "ops_mars_gemma4.json").read_text(encoding="utf8"))
+    metax = json.loads((docs / "ops_metax_gemma4.json").read_text(encoding="utf8"))
+    assert mars.pop("flash_attn_with_kvcache") == {"implementations": [1]}
+    assert metax.pop("flash_attn_with_kvcache") == {"public_api_only": True}
+    assert mars == metax
+
+
+def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path):
+    import graph_stability as stability
+    from workloads import Case
+
+    (tmp_path / "config.json").write_text('{"sliding_window": 32}', encoding="utf8")
+    args = SimpleNamespace(
+        model=tmp_path,
+        output=tmp_path,
+        eval_root=tmp_path,
+        cache_len=64,
+        mode="eager",
+        rounds=2,
+    )
+    monkeypatch.setattr(stability, "free_memory", lambda: 123)
+    monkeypatch.setattr(
+        stability,
+        "Workloads",
+        lambda _: SimpleNamespace(cases={"image": [Case("image", "image", "x")]}),
+    )
+    monkeypatch.setattr(stability, "loaded_libraries", lambda: [])
+
+    class Runner:
+        def __init__(self, drift=False):
+            self.drift = drift
+            self.execution = {}
+
+        def run(self, case, count, *unused, **kwargs):
+            ids = [1] * (len(case.prompt.split()) + 3)
+            tokens = [2] * count
+            logits = np.ones((count, 4), dtype=np.float32)
+            if args.mode != "eager":
+                for mode, steps in [("eager", 1), (args.mode, count - 1)]:
+                    entry = self.execution.setdefault(
+                        mode, {"steps": 0, "example": {"device_graph_segments": 1}}
+                    )
+                    entry["steps"] += steps
+                if args.mode in ("device_graph", "host_replay"):
+                    logits[1, 0] += 0.5
+                if self.drift and self.execution["eager"]["steps"] > 1:
+                    logits[-1, 0] += 1
+            return {"input_ids": ids, "token_ids": tokens, "logits": logits}
+
+    for mode in ("eager", "mixed_graph", "device_graph", "host_replay"):
+        args.mode = mode
+        stability.check(args, Runner())
+    report = json.loads((tmp_path / "host_replay.json").read_text(encoding="utf8"))
+    assert report["cases"]["window"]["matches_capture"]
+    assert report["cases"]["window"]["max_abs"] == 0.5
+    with pytest.raises(AssertionError, match="repeat mismatch"):
+        stability.check(args, Runner(drift=True))

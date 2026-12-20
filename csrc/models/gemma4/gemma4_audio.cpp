@@ -1,12 +1,11 @@
 #include "gemma4_audio.hpp"
 
-#include "../../execution/submit.hpp"
 #include "../../utils.hpp"
+#include "gemma4_ops.hpp"
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <cmath>
-#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -140,34 +139,6 @@ infinilm::runtime::Tensor upload_f32_vector_as_dtype(
         copy_cast(fp16_t{});
     } else {
         throw std::invalid_argument("Unsupported dtype in Gemma4 audio helper");
-    }
-    return out;
-}
-
-std::vector<float> download_to_f32(infinilm::runtime::Runtime &runtime,
-                                   const infinilm::runtime::Tensor &t) {
-    runtime.syncStream();
-    auto c = t->contiguous(runtime);
-    const size_t n = c->numel();
-    std::vector<float> out(n);
-    if (c->dtype() == infinilm::runtime::DataType::kFloat32) {
-        if (c->device().type() == infinilm::runtime::Device::Type::kCpu) {
-            std::memcpy(out.data(), c->data(), n * sizeof(float));
-        } else {
-            runtime.memcpyD2H(out.data(), c->data(), n * sizeof(float));
-        }
-        return out;
-    }
-    std::vector<uint16_t> raw(n);
-    if (c->device().type() == infinilm::runtime::Device::Type::kCpu) {
-        std::memcpy(raw.data(), c->data(), n * sizeof(uint16_t));
-    } else {
-        runtime.memcpyD2H(raw.data(), c->data(), n * sizeof(uint16_t));
-    }
-    for (size_t i = 0; i < n; ++i) {
-        out[i] = (c->dtype() == infinilm::runtime::DataType::kBFloat16)
-                   ? bf16_to_f32(raw[i])
-                   : f16_to_f32(raw[i]);
     }
     return out;
 }
@@ -340,15 +311,21 @@ Gemma4AudioAttention::Gemma4AudioAttention(infinilm::runtime::Runtime &runtime,
 }
 
 void Gemma4AudioAttention::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool) {
-    const auto w = download_to_f32(runtime, per_dim_scale_.tensor());
-    std::vector<float> tiled(hidden_size_);
-    for (size_t h = 0; h < num_heads_; ++h) {
-        for (size_t d = 0; d < head_dim_; ++d) {
-            const float softp = std::log1p(std::exp(w[d]));
-            tiled[h * head_dim_ + d] = static_cast<float>(q_scale_) * softp;
-        }
-    }
-    q_dim_mult_ = upload_f32_vector_as_dtype(runtime, tiled, {1, hidden_size_}, dtype_);
+    using Tensor = infinilm::runtime::Tensor;
+    constexpr auto fp32 = infinilm::runtime::DataType::kFloat32;
+    const auto device = runtime.device().type();
+    require_provider<infini::ops::Cast>(runtime, "Cast");
+    require_provider<infini::ops::Softplus>(runtime, "Softplus");
+    auto values = Tensor::empty(runtime, {head_dim_}, fp32);
+    auto positive = Tensor::empty(runtime, {head_dim_}, fp32);
+    infinilm::execution::submit<infini::ops::Cast>(
+        runtime, infini::ops::Cast::DefaultConfig(device), per_dim_scale_.tensor(), values);
+    submit_required<infini::ops::Softplus>(runtime, "Softplus", values, 1.0, 20.0, positive);
+    auto factors = gpu_fill_shape(runtime, {num_heads_, head_dim_}, q_scale_, fp32);
+    auto scaled = gpu_mul(runtime, factors, positive->view({1, head_dim_}));
+    q_dim_mult_ = Tensor::empty_parameter(runtime, {1, hidden_size_}, dtype_);
+    infinilm::execution::submit<infini::ops::Cast>(
+        runtime, infini::ops::Cast::DefaultConfig(device), scaled->view({1, hidden_size_}), q_dim_mult_);
 }
 
 infinilm::runtime::Tensor Gemma4AudioAttention::forward(

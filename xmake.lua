@@ -168,7 +168,7 @@ target("test_rank_barrier")
     end
 target_end()
 
-for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
+for _, name in ipairs({"operator_tuning", "tensor_empty_view", "gemma4_segmented_decode"}) do
     target("test_" .. name)
         set_default(false)
         set_kind("binary")

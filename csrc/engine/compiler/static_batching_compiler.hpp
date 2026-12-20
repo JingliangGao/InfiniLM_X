@@ -30,6 +30,7 @@ private:
         InfinilmModel::Input input;
         Compiled compiled;
         StaticDecodeMetadata metadata;
+        std::shared_ptr<size_t> replay_past_length;
     };
 
     std::unordered_map<
