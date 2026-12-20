@@ -13,6 +13,7 @@ from tqdm import tqdm
 
 from . import _core as infinicore
 from ._safetensors_mmap import SafeTensorsMmap
+from .moe_config import normalize_moe_ep_backend
 
 if TYPE_CHECKING:
     import torch
@@ -310,7 +311,12 @@ def load_model_state_dict_by_file(
     if (
         is_gemma4
         and dist_config is not None
-        and getattr(dist_config, "moe_ep_backend", "disabled") == "disabled"
+        # A raw, empty backend is disabled in the native distributed config.
+        # CLI "auto" is resolved before constructing the model.
+        and normalize_moe_ep_backend(
+            getattr(dist_config, "moe_ep_backend", None) or "disabled"
+        )
+        == "disabled"
     ):
         # Only tensor parallelism splits the inner width of each expert.
         remap_options["tp_size"] = len(getattr(dist_config, "tp_device_ids", ())) or 1

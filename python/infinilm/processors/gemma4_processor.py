@@ -50,7 +50,6 @@ class Gemma4Processor(BasicLLMProcessor):
             self.tokenizer = self.processor.tokenizer
         except Exception:
             self.processor = None
-            self.supports_audio = False
             self.tokenizer = AutoTokenizer.from_pretrained(
                 model_dir_path, trust_remote_code=True
             )

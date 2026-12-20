@@ -75,6 +75,41 @@ class RawCheckpointLoadingTest(unittest.TestCase):
                     )
                     self.assertIs(result[gated_key], gated)
 
+    def test_gemma4_disabled_aliases_split_width_only_for_tp(self):
+        name = "model.language_model.layers.0.moe.experts.gate_up_proj"
+        cfg = {"model_type": "gemma4", "text_config": {"tie_word_embeddings": False}}
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "config.json").write_text(json.dumps(cfg))
+            _write_shard(
+                Path(root, "a.safetensors"),
+                [(name, "F32", [4, 8, 2], struct.pack("<64f", *range(64)))],
+            )
+            disabled = ("disabled", "off", "NONE", "standard", "0", "")
+            for backend in (*disabled, "local_allreduce", "tp_ep"):
+                with self.subTest(backend=backend):
+                    shapes = []
+
+                    def publish(tensors, strict):
+                        shapes.append(tuple(tensors[name].shape))
+
+                    model = SimpleNamespace(
+                        hf_config=cfg,
+                        distributed_config=SimpleNamespace(
+                            pp_size=1, tp_device_ids=[0, 1], moe_ep_backend=backend
+                        ),
+                        state_dict_keyname=lambda: [name],
+                        state_dict=lambda: _parameter_metadata(
+                            {name: infinicore.float32}
+                        ),
+                        load_state_dict=publish,
+                        process_weights_after_loading=lambda: None,
+                    )
+                    loading.load_model_state_dict_by_file(
+                        model, root, dtype=infinicore.float32
+                    )
+                    expected = (4, 2, 4, 2) if backend in disabled else (4, 8, 2)
+                    self.assertEqual(shapes, [expected])
+
     def test_pipeline_reads_sources_before_remapping(self):
         prefix = "model.language_model.layers.0.linear_attn.in_proj_"
         packed = prefix + "qkv.weight"
