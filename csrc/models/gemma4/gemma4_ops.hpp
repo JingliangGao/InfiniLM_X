@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../execution/submit.hpp"
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -21,6 +22,24 @@ inline constexpr bool has_public_op = false;
 
 template <class Op>
 inline constexpr bool has_public_op<Op, std::void_t<decltype(sizeof(Op))>> = true;
+
+// Older SDKs only support the original single-rank signature.
+template <class Op>
+constexpr bool has_expert_map() {
+    using T = infini::ops::Tensor;
+    if constexpr (has_public_op<Op>) {
+        return std::is_invocable_v<const Op &, T, T, T, T, T, std::optional<T>, std::string, T>;
+    }
+    return false;
+}
+
+// An older mapped SDK returns BF16. Only request FP32 if the installed
+// operator explicitly accepts it as the destination for local sums.
+template <class Op, class = void>
+inline constexpr bool has_fp32_expert_partials = false;
+
+template <class Op>
+inline constexpr bool has_fp32_expert_partials<Op, std::void_t<decltype(Op::kFp32ExpertPartials)>> = Op::kFp32ExpertPartials;
 
 template <class Op>
 void require_provider(infinilm::runtime::Runtime &runtime, const char *name) {

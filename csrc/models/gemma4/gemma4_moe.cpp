@@ -337,16 +337,29 @@ Gemma4RouterOutput Gemma4TextRouter::forward(infinilm::runtime::Runtime &runtime
 }
 
 Gemma4TextExperts::Gemma4TextExperts(infinilm::runtime::Runtime &runtime,
-                                     const Gemma4TextConfigData &cfg)
+                                     const Gemma4TextConfigData &cfg,
+                                     const infinilm::engine::distributed::RankInfo &rank,
+                                     const infinilm::runtime::Tensor &expert_map)
     : num_experts_(cfg.num_experts),
       hidden_size_(cfg.hidden_size),
       moe_intermediate_size_(cfg.moe_intermediate_size),
       top_k_experts_(cfg.top_k_experts),
-      dtype_(cfg.dtype) {
+      dtype_(cfg.dtype),
+      tp_comm_(expert_map ? rank.comm : nullptr),
+      expert_map_(expert_map) {
+    const bool invalid_shard = rank.tp_size > 1
+                            && (!tp_comm_ || !expert_map_ || !uses_device_experts(runtime.device().type())
+                                || expert_map_->numel() != num_experts_ || num_experts_ % rank.tp_size != 0);
+    if (rank.tp_size < 1 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size
+        || (rank.tp_size == 1 && expert_map_) || invalid_shard) {
+        throw std::invalid_argument("Gemma4 expert placement does not match the local rank.");
+    }
+    // Axis zero selects whole experts. Packed gate/up rows remain together
+    // and the original checkpoint shapes need no Python-side transformation.
     gate_up_proj_ = infinilm::weights::Weight(
-        runtime, {num_experts_, 2 * moe_intermediate_size_, hidden_size_}, dtype_);
+        runtime, {num_experts_, 2 * moe_intermediate_size_, hidden_size_}, dtype_, 0, rank.tp_rank, rank.tp_size);
     down_proj_ = infinilm::weights::Weight(
-        runtime, {num_experts_, hidden_size_, moe_intermediate_size_}, dtype_);
+        runtime, {num_experts_, hidden_size_, moe_intermediate_size_}, dtype_, 0, rank.tp_rank, rank.tp_size);
     this->bind_weight("gate_up_proj", gate_up_proj_);
     this->bind_weight("down_proj", down_proj_);
 
@@ -377,11 +390,32 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(infinilm::runtime::Runtime 
         if (!routing.device_ids || !routing.device_scores || k != top_k_experts_) {
             throw std::invalid_argument("Gemma4 requires complete device routing for each token.");
         }
-        auto output = infinilm::runtime::Tensor::empty(runtime, {n, hidden_size_}, dtype_);
-        submit_required<infini::ops::RoutedExperts>(
-            runtime, "RoutedExperts", hidden_states_2d, gu_bank, dn_bank,
-            routing.device_scores, routing.device_ids, std::string("gelu_tanh"), output);
+        // Preserve the unsharded top-k accumulator until after the reduction.
+        const bool reduce_fp32 = tp_comm_ && has_fp32_expert_partials<infini::ops::RoutedExperts>;
+        auto output = infinilm::runtime::Tensor::empty(
+            runtime, {n, hidden_size_}, reduce_fp32 ? infinilm::runtime::DataType::kFloat32 : dtype_);
+        if constexpr (has_expert_map<infini::ops::RoutedExperts>()) {
+            const std::optional<infinilm::runtime::Tensor> map = expert_map_
+                                                                   ? std::optional<infinilm::runtime::Tensor>{expert_map_}
+                                                                   : std::nullopt;
+            submit_required<infini::ops::RoutedExperts>(
+                runtime, "RoutedExperts", hidden_states_2d, gu_bank, dn_bank,
+                routing.device_scores, routing.device_ids, map, std::string("gelu_tanh"), output);
+        } else {
+            submit_required<infini::ops::RoutedExperts>(
+                runtime, "RoutedExperts", hidden_states_2d, gu_bank, dn_bank,
+                routing.device_scores, routing.device_ids, std::string("gelu_tanh"), output);
+        }
         INFINILM_TRACE_OP(RoutedExperts, output);
+        if (tp_comm_) {
+            // Each expert contributes on exactly one rank. Sum once before the output RMSNorm.
+            infinilm::engine::distributed::allreduce_(runtime, output, output, infinicclSum, tp_comm_);
+            if (reduce_fp32) {
+                auto rounded = infinilm::runtime::Tensor::empty(runtime, {n, hidden_size_}, dtype_);
+                submit_required<infini::ops::Cast>(runtime, "Cast", output, rounded);
+                return rounded;
+            }
+        }
         return output;
     }
 

@@ -4,6 +4,8 @@
 #include "../../execution/optional_fusion.hpp"
 #include "../../execution/submit.hpp"
 #include "../../utils.hpp"
+#include "gemma4_expert_map.hpp"
+#include "gemma4_ops.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
 #include <cmath>
@@ -275,7 +277,8 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
                                        const Gemma4TextConfigData &cfg,
                                        size_t layer_idx,
                                        const infinilm::engine::distributed::RankInfo &rank_info,
-                                       infinilm::backends::AttentionBackend attention_backend)
+                                       infinilm::backends::AttentionBackend attention_backend,
+                                       const infinilm::runtime::Tensor &expert_map)
     : layer_idx_(layer_idx),
       hidden_size_(cfg.hidden_size),
       ple_dim_(cfg.hidden_size_per_layer_input),
@@ -306,7 +309,7 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
 
     if (enable_moe_block_) {
         router_ = this->bind_child("router", std::make_shared<Gemma4TextRouter>(runtime, cfg));
-        experts_ = this->bind_child("experts", std::make_shared<Gemma4TextExperts>(runtime, cfg));
+        experts_ = this->bind_child("experts", std::make_shared<Gemma4TextExperts>(runtime, cfg, rank_info, expert_map));
         post_feedforward_layernorm_1_ = this->bind_child(
             "post_feedforward_layernorm_1",
             std::make_shared<infinilm::layers::RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype));
@@ -540,7 +543,8 @@ void Gemma4DecoderLayer::forward_with_residual(
 Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
                                  const Gemma4TextConfigData &cfg,
                                  const infinilm::engine::distributed::RankInfo &rank_info,
-                                 infinilm::backends::AttentionBackend attention_backend)
+                                 infinilm::backends::AttentionBackend attention_backend,
+                                 const infinilm::layers::moe::EPConfig &ep)
     : cfg_(cfg) {
     if (rank_info.pp_size <= 0 || rank_info.pp_stage < 0
         || rank_info.pp_stage >= rank_info.pp_size
@@ -560,8 +564,23 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
         throw std::invalid_argument(
             "Gemma4 pipeline parallel requires tp_size == 1, no PLE, no KV sharing and no MoE block");
     }
-    if (cfg_.enable_moe_block && rank_info.tp_size != 1) {
-        throw std::invalid_argument("Gemma4 MoE currently requires tp_size == 1");
+    infinilm::runtime::Tensor expert_map;
+    if (ep.backend != infinilm::layers::moe::EPBackend::Disabled) {
+        using Type = infinilm::runtime::Device::Type;
+        if (!cfg_.enable_moe_block || pp_size_ != 1 || cfg_.dtype != infinilm::runtime::DataType::kBFloat16
+            || (device_.type() != Type::kMars && device_.type() != Type::kMetax)) {
+            throw std::invalid_argument("Gemma4 EP requires a BF16 Mars or MetaX MoE model without pipeline parallelism.");
+        }
+        if (!has_expert_map<infini::ops::RoutedExperts>()) {
+            throw std::runtime_error("Gemma4 EP requires an InfiniOps build with the `expert_map` input.");
+        }
+        require_provider<infini::ops::RoutedExperts>(runtime, "RoutedExperts");
+        const auto rows = gemma4_expert_map(ep, cfg_.num_experts, cfg_.top_k_experts, tp_size_, tp_rank_);
+        expert_map = infinilm::runtime::Tensor::empty_parameter(
+            runtime, {rows.size()}, infinilm::runtime::DataType::kInt32);
+        runtime.memcpyH2D(expert_map->data(), rows.data(), rows.size() * sizeof(int32_t), false);
+    } else if (cfg_.enable_moe_block && tp_size_ != 1) {
+        throw std::invalid_argument("Gemma4 multi-rank MoE requires explicit local_allreduce expert parallelism.");
     }
     const auto layer_range = gemma4_pipeline_layer_range(
         cfg_.num_hidden_layers, pp_size_, pp_stage_);
@@ -587,7 +606,7 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
     for (size_t i = local_layer_begin_; i < local_layer_end_; ++i) {
         layers_.push_back(this->bind_child(
             "layers." + std::to_string(i),
-            std::make_shared<Gemma4DecoderLayer>(runtime, cfg_, i, rank_info, attention_backend)));
+            std::make_shared<Gemma4DecoderLayer>(runtime, cfg_, i, rank_info, attention_backend, expert_map)));
     }
 
     if (is_last_pp_stage()) {

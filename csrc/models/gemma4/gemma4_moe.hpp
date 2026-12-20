@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../weights/weights.hpp"
@@ -54,7 +55,8 @@ private:
 /// CPU and NVIDIA retain the grouped reference path with host-side routing.
 class Gemma4TextExperts : public infinilm::weights::ModelWeights {
 public:
-    Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg);
+    Gemma4TextExperts(infinilm::runtime::Runtime &runtime, const Gemma4TextConfigData &cfg,
+                      const infinilm::engine::distributed::RankInfo &rank, const infinilm::runtime::Tensor &expert_map);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states_2d,
@@ -67,6 +69,8 @@ private:
     size_t top_k_experts_{0};
     infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kBFloat16};
 
+    infinicclComm_t tp_comm_{nullptr};
+    infinilm::runtime::Tensor expert_map_;
     infinilm::weights::Weight gate_up_proj_;
     infinilm::weights::Weight down_proj_;
     infinilm::runtime::Tensor ones_k_;

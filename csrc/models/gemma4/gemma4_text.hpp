@@ -5,6 +5,7 @@
 #include "../../layers/embedding/embedding.hpp"
 #include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "gemma4_attention.hpp"
@@ -51,7 +52,8 @@ public:
                        const Gemma4TextConfigData &cfg,
                        size_t layer_idx,
                        const infinilm::engine::distributed::RankInfo &rank_info,
-                       infinilm::backends::AttentionBackend attention_backend);
+                       infinilm::backends::AttentionBackend attention_backend,
+                       const infinilm::runtime::Tensor &expert_map);
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
@@ -119,7 +121,8 @@ public:
     Gemma4TextModel(infinilm::runtime::Runtime &runtime,
                     const Gemma4TextConfigData &cfg,
                     const infinilm::engine::distributed::RankInfo &rank_info,
-                    infinilm::backends::AttentionBackend attention_backend);
+                    infinilm::backends::AttentionBackend attention_backend,
+                    const infinilm::layers::moe::EPConfig &ep);
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 

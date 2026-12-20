@@ -182,6 +182,18 @@ for _, name in ipairs({"operator_tuning", "tensor_empty_view", "gemma4_segmented
     target_end()
 end
 
+target("test_gemma4_expert_map")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_deps("infinilm_runtime")
+    add_includedirs("csrc")
+    add_files("test/native/gemma4_expert_map_test.cpp", "csrc/weights/weights.cpp", "csrc/layers/moe/ep/ep_config.cpp")
+    if is_plat("linux") then
+        add_syslinks("pthread")
+    end
+target_end()
+
 target("test_post_load_traversal")
     set_default(false)
     set_kind("binary")

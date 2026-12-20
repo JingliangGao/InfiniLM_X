@@ -115,6 +115,36 @@ bindings, including 16, 17 and 2048 tokens. The chat suite at batch one
 exercises long prefill and single-token decode only. Compare TTFT, end-to-end
 throughput, decode throughput and token parity at equal actual lengths.
 
+## Experimental 26B expert parallelism
+
+Use a matching InfiniOps build where `RoutedExperts` accepts `expert_map`.
+A clean installation must include the updated nested dependency before this
+example can run. Check the generated header and the installed library in the
+same prefix. Rebuild all three components together after advancing the pins.
+Earlier single-rank SDKs remain supported for `--tp 1`.
+
+```bash
+python scripts/gemma4_eval/run.py suite --device metax --tp 2 --expert-parallel \
+    --eval-root /data/eval_gemma4 --model /data/models/gemma-4-26B-A4B-it \
+    --hf-device-map balanced --require-token-match --require-clean-trace \
+    --require-benchmark-lengths --output results/26b-ep2
+```
+
+For the baseline use `--tp 1`, omit `--expert-parallel` and choose a fresh
+output directory. Keep the HF setup, prompts, preprocessing and lengths
+identical for both runs. The flag reaches only native subprocesses.
+Use `--device mars` on HPCC. Do not use `--graph` or pipeline parallelism.
+This path requires BF16 MoE and a `local_allreduce` group matching the
+tensor-parallel group. All ranks must own equal expert counts of at least K.
+The 128-expert model uses 64 complete experts per rank on two devices.
+
+Collectives operate on [N,H] local partials. With an SDK that advertises
+`kFp32ExpertPartials` the reduction precedes BF16 rounding. This doubles
+the expert collective payload relative to BF16. Check token agreement and
+measure decode on the actual devices. The order of floating-point additions
+can still differ from a single device. Inspect the per-rank trace and verify
+that all `RoutedExperts` calls execute on the intended devices.
+
 ## Performance and trace
 
 ```bash

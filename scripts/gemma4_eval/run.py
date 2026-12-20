@@ -236,6 +236,7 @@ def run_native(worker_args, modalities, workloads):
         worker_args.tp,
         worker_args.cache_len,
         graph=worker_args.graph,
+        expert_parallel=worker_args.expert_parallel,
         pre_transpose=worker_args.pre_transpose,
         weight_load_mode=worker_args.weight_load_mode,
     )
@@ -287,6 +288,11 @@ def parse_args():
         "--device", default="metax", choices=["metax", "mars", "cuda", "cpu"]
     )
     parser.add_argument("--tp", type=int, default=1)
+    parser.add_argument(
+        "--expert-parallel",
+        action="store_true",
+        help="Shard complete experts across the native Mars or MetaX TP group",
+    )
     parser.add_argument("--cache-len", type=int, default=4096)
     parser.add_argument(
         "--graph",
@@ -308,6 +314,13 @@ def parse_args():
     parser.add_argument("--require-token-match", action="store_true")
     parser.add_argument("--require-clean-trace", action="store_true")
     args = parser.parse_args()
+    if args.expert_parallel:
+        if args.mode in ("reference", "compare"):
+            parser.error("--expert-parallel applies to native workloads only")
+        if args.tp < 2 or args.device not in ("mars", "metax"):
+            parser.error("--expert-parallel requires --tp >= 2 on Mars or MetaX")
+        if args.graph:
+            parser.error("Gemma 4 MoE does not support --graph")
     if args.require_benchmark_lengths and args.mode not in ("suite", "performance"):
         parser.error("--require-benchmark-lengths applies only to suite or performance")
     if args.mode == "compare" and not (args.capture_dir and args.reference_dir):
@@ -364,6 +377,8 @@ def model_command(args, mode, output):
         ]
         if args.graph:
             command.append("--graph")
+        if args.expert_parallel:
+            command.append("--expert-parallel")
         if args.pre_transpose:
             command.append("--pre-transpose")
     if mode in ("trace", "_trace_worker") and args.trace_tokens is not None:
@@ -480,6 +495,8 @@ def main():
     else:
         report["experiment"].update(
             tp=args.tp,
+            expert_parallel=args.expert_parallel,
+            moe_ep_size=args.tp if args.expert_parallel else 1,
             cache_len=args.cache_len,
             cache="static",
             pre_transpose=args.pre_transpose,

@@ -260,6 +260,57 @@ def test_strict_compare_rejects_prompt_mismatch(benchmark, monkeypatch, tmp_path
     assert benchmark.main() == 1
 
 
+@pytest.mark.parametrize("device", ["metax", "mars"])
+def test_expert_parallel_native_only(benchmark, monkeypatch, tmp_path, device):
+    argv = [
+        "run.py",
+        "suite",
+        "--output",
+        str(tmp_path),
+        "--model",
+        str(tmp_path),
+        "--eval-root",
+        str(tmp_path),
+        "--device",
+        device,
+        "--tp",
+        "2",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert not benchmark.parse_args().expert_parallel
+    argv.append("--expert-parallel")
+    args = benchmark.parse_args()
+    for mode in ("performance", "capture", "trace", "_trace_worker"):
+        command = benchmark.model_command(args, mode, tmp_path)
+        assert command.count("--expert-parallel") == 1
+        assert command[command.index("--tp") + 1] == "2"
+    assert "--expert-parallel" not in benchmark.model_command(
+        args, "reference", tmp_path
+    )
+
+
+@pytest.mark.parametrize("extra", [["--tp", "1"], ["--device", "cuda"], ["--graph"]])
+def test_reject_unsupported_expert_parallel(benchmark, monkeypatch, tmp_path, extra):
+    argv = [
+        "run.py",
+        "suite",
+        "--output",
+        str(tmp_path),
+        "--model",
+        str(tmp_path),
+        "--eval-root",
+        str(tmp_path),
+        "--tp",
+        "2",
+        "--expert-parallel",
+        *extra,
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        benchmark.parse_args()
+    assert error.value.code == 2
+
+
 def test_graph_option_tracks_actual_execution(benchmark, monkeypatch, tmp_path):
     argv = [
         "run.py",

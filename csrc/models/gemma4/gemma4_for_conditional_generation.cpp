@@ -36,13 +36,14 @@ Gemma4Model::Gemma4Model(infinilm::runtime::Runtime &runtime,
                          const Gemma4VisionConfigData &vcfg,
                          const Gemma4AudioConfigData &acfg,
                          const infinilm::engine::distributed::RankInfo &rank,
-                         infinilm::backends::AttentionBackend attention_backend)
+                         infinilm::backends::AttentionBackend attention_backend,
+                         const infinilm::layers::moe::EPConfig &ep)
     : cfg_(cfg), vcfg_(vcfg), acfg_(acfg),
       pp_size_(static_cast<size_t>(rank.pp_size)),
       pp_stage_(static_cast<size_t>(rank.pp_stage)) {
     language_model_ = this->bind_child(
         "language_model",
-        std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend));
+        std::make_shared<Gemma4TextModel>(runtime, cfg_, rank, attention_backend, ep));
     if ((pp_size_ == 1 || pp_stage_ == 0) && vcfg_.enabled) {
         vision_tower_ = this->bind_child(
             "vision_tower",
@@ -190,7 +191,7 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
     std::shared_ptr<infinilm::config::ModelConfig> model_config,
     const infinilm::engine::distributed::RankInfo &rank,
     infinilm::backends::AttentionBackend attention_backend,
-    const infinilm::layers::moe::EPConfig &) {
+    const infinilm::layers::moe::EPConfig &ep) {
     models::validate_runtime_construction(model_config, runtime, rank);
     model_config_ = model_config;
     cfg_ = parse_gemma4_text_config(*model_config);
@@ -204,7 +205,7 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
 
     model_ = this->bind_child(
         "model",
-        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend));
+        std::make_shared<Gemma4Model>(runtime, cfg_, vcfg_, acfg_, rank, attention_backend, ep));
     if (!cfg_.tie_word_embeddings && (pp_size_ == 1 || pp_stage_ + 1 == pp_size_)) {
         lm_head_ = this->bind_child(
             "lm_head",

@@ -20,7 +20,8 @@ public:
                 const Gemma4VisionConfigData &vcfg,
                 const Gemma4AudioConfigData &acfg,
                 const infinilm::engine::distributed::RankInfo &rank,
-                infinilm::backends::AttentionBackend attention_backend);
+                infinilm::backends::AttentionBackend attention_backend,
+                const infinilm::layers::moe::EPConfig &ep);
 
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
                                       infinilm::global_state::ForwardContext &forward_context) const;

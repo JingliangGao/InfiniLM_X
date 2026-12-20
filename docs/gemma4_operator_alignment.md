@@ -2,6 +2,12 @@
 
 本文档记录 `model_type = gemma4` 在 InfiniLM 中的配置驱动（Config-Driven）C++ 实现与 HuggingFace `transformers/models/gemma4/modeling_gemma4.py` 的逐模块/逐算子对齐关系。模型张量算子通过 InfiniCore / InfiniOps 提交到 MetaX。26B-A4B 可通过带 `RoutedExperts` 的 MetaX 构建在设备端完成专家分发，构建方式见 [统一评测说明](../scripts/gemma4_eval/README.md#c550-routed-experts-for-26b-a4b)。
 
+## 26B 专家并行试验
+
+参考 vLLM `vllm/model_executor/layers/fused_moe/fused_moe.py` 的 `fused_experts` 和 Transformers `transformers/models/gemma4/modeling_gemma4.py` 的 `Gemma4TextExperts`。两卡时按专家维均分两组权重，每卡保留 64 个完整专家。路由仍使用全局 128 个专家的 Top-8。设备端 `expert_map` 为 int32 [128]，远端专家映射为 -1。单卡调用不传映射，新版 Python 接口在 `ids` 后显式传 `None`。
+
+每卡读取 BF16 隐藏态 [N,H]、权重 [64,2I,H] 和 [64,H,I]、FP32 权重分数及 int32 专家编号 [N,8]。支持 `kFp32ExpertPartials` 的算子输出 FP32 [N,H]，跨卡求和一次，设备端 `Cast` 转回 BF16 后进入归一化。只支持映射的旧算子先舍入为 BF16。两种方式都可能因加法顺序影响结果，不能由分片测试推断整模逐词一致或双卡提速。参见[评测参数和限制](../scripts/gemma4_eval/README.md#experimental-26b-expert-parallelism)。
+
 ---
 
 ## 1. 支持的模型规格与配置驱动设计
@@ -35,7 +41,7 @@
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextAttention` (sliding / full / KV sharing / `k_eq_v`) | `gemma4_attention.cpp` (`Gemma4Attention::forward`) | `position_ids [1, S]`, `hidden_states [1, S, H]`, `vision_spans` | `[1, S, H]` (`cfg.dtype`) | `Gemm`, `RmsNorm`, `RotaryEmbedding`, `Copy`, `Tril`/`Triu`/`Fill`, `Softmax`。<br>非共享且非 `k_eq_v` 层融合 `qkv_proj_` 一次投影；`scaling=1.0`（Q/K 经 RMSNorm）；`is_kv_shared` 层复用最近同类型非共享层的 `kv_cache_vec`；当前要求 `STATIC_ATTN` 与 `batch_size == 1`。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextMLP` (`gelu_pytorch_tanh`) | `gemma4_text.cpp` (`Gemma4MLP::forward`) | `hidden_states [B, S, H]` | `[B, S, H]` (`cfg.dtype`) | `Gemm`, `Gelu("tanh")`, `Mul`。融合 `gate_up_proj_` 单次投影，`use_double_wide_mlp && is_kv_shared` 时自动将中间维度翻倍；支持 `TP>=1` 列/行切分。 |
 | `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextRouter` (`enable_moe_block`) | `gemma4_moe.cpp` (`Gemma4TextRouter::forward`) | `hidden_states_2d [N, H]` | `device_scores [N, K] (fp32)`, `device_ids [N, K] (int32)` | `RmsNorm` (unscaled) -> `Mul` (`scale * H^-0.5`) -> `Gemm` (`proj`) -> `TopkSoftmax` (renormalize=true) -> `Embedding` + `Mul` (GPU 侧施加 `per_expert_scale`)。MetaX BF16 设备分发构建直接传递设备侧专家编号和权重。 |
-| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextExperts` (`128 experts, top-8`) | `gemma4_moe.cpp` (`Gemma4TextExperts::forward`) | `hidden_states_2d [N, H]`, `routing` | `[N, H]` (`cfg.dtype`) | `RoutedExperts` 在设备端选择专家权重，保留 `Gelu(tanh) × up`。当 N × K ≤ 专家数时直接按路由编号选择输入和权重；其余情况在设备端按路由并行计数、分配槽位并按 16 行对齐。最终沿 Top-K 顺序以 FP32 加权累加并转回 BF16。仅支持 MetaX BF16，缺少设备实现时在 MoE 初始化阶段报错。 |
+| `transformers/models/gemma4/modeling_gemma4.py` | `Gemma4TextExperts` (`128 experts, top-8`) | `gemma4_moe.cpp` (`Gemma4TextExperts::forward`) | `hidden_states_2d [N, H]`, `routing` | `[N, H]` (`cfg.dtype`) | `RoutedExperts` 在设备端选择专家权重，保留 `Gelu(tanh) × up`。当 N × K ≤ 专家数时直接按路由编号选择输入和权重；其余情况在设备端按路由并行计数、分配槽位并按 16 行对齐。最终沿 Top-K 顺序以 FP32 加权累加并转回 BF16。MetaX 和 Mars 的设备路径要求 BF16 输入。启用专家并行时，阈值按本卡专家数计算，归约说明见下文。 |
 
 ### 2.2 视觉编码器（Vision Encoder & Projection）
 
