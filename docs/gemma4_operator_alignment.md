@@ -2,6 +2,33 @@
 
 本文档记录 `model_type = gemma4` 在 InfiniLM 中的配置驱动（Config-Driven）C++ 实现与 HuggingFace `transformers/models/gemma4/modeling_gemma4.py` 的逐模块/逐算子对齐关系。模型张量算子通过 InfiniCore / InfiniOps 提交到 MetaX。26B-A4B 可通过带 `RoutedExperts` 的 MetaX 构建在设备端完成专家分发，构建方式见 [统一评测说明](../scripts/gemma4_eval/README.md#c550-routed-experts-for-26b-a4b)。
 
+## MetaX 26B 解码输出分数实验
+
+| 对照项 | 参考实现 | 本仓库实现 |
+|---|---|---|
+| 输出分数限制 | Transformers 5.24.1，`transformers/models/gemma4/modeling_gemma4.py` 的 `Gemma4ForConditionalGeneration.forward` | `csrc/models/gemma4/gemma4_for_conditional_generation.cpp` 的末尾投影，调用 InfiniOps `src/base/logit_softcap.h` 中的 `LogitSoftcap` |
+| 输入 | BF16 分数和模型配置 `final_logit_softcapping` | MetaX 上同一连续 BF16 输入与输出缓冲区，有限正数 `float cap`。形状为 `[B,S,V]`，分片词表宽度为本卡的 V |
+| 输出及精度 | 依次计算 `logits / cap`、`tanh`、`* cap`，三步分别舍入为 BF16 | 相同形状、相同设备和数据类型。融合到一个设备核中并保留三个舍入点。原地写回，不提供梯度 |
+
+实验默认关闭。团队固定的 InfiniOps 版本尚未提供该算子，默认构建清单保持不变。测试时，在框架仓库根目录为包含 `LogitSoftcap` 的 InfiniOps 生成独立清单。
+
+```bash
+profile_dir=$(mktemp -d)
+python - "$profile_dir/metax-softcap.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+ops = json.loads(Path("docs/ops_metax_gemma4.json").read_text(encoding="utf8"))
+ops["logit_softcap"] = {"implementations": [0]}
+Path(sys.argv[1]).write_text(json.dumps(ops, indent=2), encoding="utf8")
+PY
+```
+
+将 `-DINFINI_OPS_OPS="$profile_dir/metax-softcap.json"` 传给实验版 InfiniOps 的 CMake 构建，再用同一 SDK 编译框架。在启动推理进程前设置 `INFINILM_GEMMA4_BF16_SOFTCAP=1`。仅 MetaX 上的 BF16 Gemma 4 MoE 启用此分支。旧 SDK、未注册的实现和其他设备保留原有设备计算路径。
+
+评测记录中的环境变量表示请求的配置。请再通过算子跟踪确认 `LogitSoftcap` 实际执行。用 InfiniOps 的 `tests/test_logit_softcap.py` 验证舍入，整模对照另需固定输入词元、生成长度和 HF 配置。算子逐值相等不能证明图片的长序列全部相等。
+
 ## 26B 专家并行试验
 
 参考 vLLM `vllm/model_executor/layers/fused_moe/fused_moe.py` 的 `fused_experts` 和 Transformers `transformers/models/gemma4/modeling_gemma4.py` 的 `Gemma4TextExperts`。两卡时按专家维均分两组权重，每卡保留 64 个完整专家。路由仍使用全局 128 个专家的 Top-8。设备端 `expert_map` 为 int32 [128]，远端专家映射为 -1。单卡调用不传映射，新版 Python 接口在 `ids` 后显式传 `None`。
