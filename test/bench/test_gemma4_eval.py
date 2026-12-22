@@ -413,6 +413,16 @@ def test_gemma4_backend_operator_profiles():
     assert mars == metax
 
 
+def test_softcap_experiment_metadata(benchmark, monkeypatch):
+    """Keep separate records for default and experimental builds."""
+    flag = "INFINILM_GEMMA4_BF16_SOFTCAP"
+    monkeypatch.setattr(benchmark, "command_output", lambda *args: None)
+    monkeypatch.delenv(flag, raising=False)
+    assert flag not in benchmark.environment("metax")["env"]
+    monkeypatch.setenv(flag, "1")
+    assert benchmark.environment("metax")["env"][flag] == "1"
+
+
 @pytest.mark.parametrize("device", ["mars", "metax"])
 def test_graph_stability_detects_replay_drift(benchmark, monkeypatch, tmp_path, device):
     import graph_stability as stability

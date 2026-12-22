@@ -101,6 +101,7 @@ def environment(device):
                 "INFINILM_GEMMA4_VISION_BATCH",
                 "INFINILM_GEMMA4_VISION_QKV",
                 "INFINILM_GEMMA4_DEVICE_DECODE",
+                "INFINILM_GEMMA4_BF16_SOFTCAP",
                 "INFINILM_GEMMA4_FP32_REDUCTIONS",
                 "MARS_VISIBLE_DEVICES",
                 "HPCC_VISIBLE_DEVICES",
