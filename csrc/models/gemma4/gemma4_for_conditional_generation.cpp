@@ -333,6 +333,19 @@ infinilm::InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
         }
         const double cap = cfg_.final_logit_softcapping;
         const auto dev_type = runtime.device().type();
+#if defined(INFINI_OPS_BASE_LOGIT_SOFTCAP_H_)
+        const auto *softcap = std::getenv("INFINILM_GEMMA4_BF16_SOFTCAP");
+        if (cfg_.enable_moe_block && dev_type == infinilm::runtime::Device::Type::kMetax
+            && target->dtype() == infinilm::runtime::DataType::kBFloat16
+            && softcap && std::strcmp(softcap, "1") == 0
+            && !infini::ops::LogitSoftcap::active_implementation_indices(dev_type).empty()) {
+            infinilm::execution::submit<infini::ops::LogitSoftcap>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::LogitSoftcap::DefaultConfig(dev_type),
+                target, static_cast<float>(cap), target);
+            return;
+        }
+#endif
         infinilm::execution::submit<infini::ops::Mul>(
             runtime, infini::ops::Mul::DefaultConfig(dev_type),
             target, 2.0 / cap, target);
