@@ -223,6 +223,35 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
             }
         }
     }
+    if (!decode_single
+        && runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+        && x->ndim() == 3 && x->size(0) == 1 && x->size(1) > 256
+        && x->is_contiguous()) {
+        const auto chunk_dev = runtime.device().type();
+        const size_t tokens = x->size(1);
+        auto x_2d = x->view({tokens, x->size(2)});
+        auto out = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
+        auto out_2d = out->view({tokens, x->size(2)});
+        const auto copy_config = infini::ops::Copy::DefaultConfig(chunk_dev);
+        constexpr size_t chunk = 256;
+        for (size_t s0 = 0; s0 < tokens; s0 += chunk) {
+            const size_t c = std::min(chunk, tokens - s0);
+            auto x_chunk = x_2d->narrow({{0, s0, c}});
+            auto gate_up = gate_up_proj_->forward(runtime, x_chunk);
+            const size_t last = gate_up->ndim() - 1;
+            const size_t half = gate_up->size(last) / 2;
+            auto gate = gate_up->narrow({{last, 0, half}})->contiguous(runtime);
+            auto up = gate_up->narrow({{last, half, half}})->contiguous(runtime);
+            gpu_gelu_tanh_inplace(runtime, gate);
+            gpu_mul_inplace(runtime, gate, up);
+            auto down = down_proj_->forward(runtime, gate);
+            auto dst = out_2d->narrow({{0, s0, c}});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, copy_config, down, false, dst);
+        }
+        return out;
+    }
+
     infinilm::runtime::Tensor gate_up;
     if (decode_single) {
         gate_up = linear_forward_reuse(*gate_up_proj_, runtime, x, gate_up_buf_, true);
@@ -239,12 +268,10 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
     const bool fused_device = dev_type == infinilm::runtime::Device::Type::kCpu
                               || dev_type == infinilm::runtime::Device::Type::kNvidia;
     infinilm::runtime::Tensor activation;
-    if (decode_single) {
-        activation = activation_buf_.view(runtime, activation_shape, gate_up->dtype());
-    } else {
-        activation = infinilm::runtime::Tensor::empty(runtime, activation_shape, gate_up->dtype());
-    }
     if (fused_device) {
+        activation = decode_single
+                         ? activation_buf_.view(runtime, activation_shape, gate_up->dtype())
+                         : infinilm::runtime::Tensor::empty(runtime, activation_shape, gate_up->dtype());
         infinilm::execution::submit<infini::ops::GeluTanhAndMul>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             infini::ops::GeluTanhAndMul::DefaultConfig(dev_type),

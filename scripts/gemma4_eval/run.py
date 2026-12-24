@@ -268,7 +268,7 @@ def parse_args():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--eval-root", type=Path)
     parser.add_argument("--model", type=Path)
-    parser.add_argument("--device", default="metax", choices=["metax", "cuda", "cpu"])
+    parser.add_argument("--device", default="metax", choices=["metax", "cuda", "cpu", "npu"])
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--pp", type=int, default=1)
     parser.add_argument("--cache-len", type=int, default=4096)

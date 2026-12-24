@@ -445,10 +445,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     // 5. QK^T with Gemma 4 scaling = 1.0f
     const size_t ngroup = num_heads_ / num_kv_heads_;
-    // Zero-copy view for single-token decode (seq_len == 1): [B, 1, H, D] has identical layout to [B, H, 1, D]
-    auto Q = (seq_len == 1)
-               ? q_reshaped->view({batch_size * num_kv_heads_, ngroup, head_dim_})
-               : q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
     auto K_3d = (batch_size == 1)
                   ? k_active->squeeze(0)
                   : k_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
@@ -456,10 +452,108 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
                ? v_active->squeeze(0)
                : v_active->contiguous(runtime)->view({batch_size * num_kv_heads_, kv_len, head_dim_});
     auto K_T = K_3d->permute({0, 2, 1});
+    constexpr auto dev_policy = infinilm::execution::RecordingPolicy::DeviceOnly;
 
+    if (batch_size == 1 && seq_len > 512
+        && dev_type == infinilm::runtime::Device::Type::kAscend
+        && vision_spans.empty()) {
+        // Chunk long prefill queries to bound the [H, S, kv_len] attention
+        // score buffer on memory-constrained devices.
+        constexpr size_t query_chunk = 256;
+        auto hidden_out = infinilm::runtime::Tensor::empty(
+            runtime, {batch_size, seq_len, hidden_size_}, q_reshaped->dtype());
+        auto hidden_out_2d = hidden_out->view({seq_len, hidden_size_});
+        for (size_t s0 = 0; s0 < seq_len; s0 += query_chunk) {
+            const size_t c = std::min(query_chunk, seq_len - s0);
+            auto q_chunk = q_reshaped->narrow({{1, s0, c}})
+                               ->permute({0, 2, 1, 3})
+                               ->contiguous(runtime)
+                               ->view({num_kv_heads_, ngroup * c, head_dim_});
+            auto attn_w = infinilm::runtime::Tensor::empty(
+                runtime, {num_kv_heads_, ngroup * c, kv_len}, q_chunk->dtype());
+            infinilm::execution::submit<infini::ops::Gemm>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                gemm_config_, q_chunk, K_T,
+                std::optional<infinilm::runtime::Tensor>{},
+                std::optional<float>{1.0F}, std::optional<float>{0.0F},
+                std::optional<int>{}, std::optional<int>{}, attn_w);
+            INFINILM_TRACE_OP(Gemm, attn_w);
+
+            auto attn_softmax = attn_w->view({num_heads_, c, kv_len});
+            const int64_t rows = static_cast<int64_t>(c);
+            const int64_t diag_hi = static_cast<int64_t>(cache_pos + s0);
+            auto mask = infinilm::runtime::Tensor::empty(
+                runtime, {c, kv_len}, attn_softmax->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, dev_policy,
+                infini::ops::Fill::DefaultConfig(dev_type),
+                mask, -std::numeric_limits<double>::infinity(), mask);
+            infinilm::execution::submit<infini::ops::Triu>(
+                runtime, dev_policy,
+                infini::ops::Triu::DefaultConfig(dev_type),
+                mask, diag_hi + 1, mask);
+            if (is_sliding_ && sliding_window_ > 0) {
+                const int64_t diag_low =
+                    diag_hi - static_cast<int64_t>(sliding_window_);
+                if (diag_low >= -rows + 1) {
+                    auto low_mask = infinilm::runtime::Tensor::empty(
+                        runtime, {c, kv_len}, attn_softmax->dtype());
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, dev_policy,
+                        infini::ops::Fill::DefaultConfig(dev_type),
+                        low_mask, -std::numeric_limits<double>::infinity(), low_mask);
+                    infinilm::execution::submit<infini::ops::Tril>(
+                        runtime, dev_policy,
+                        infini::ops::Tril::DefaultConfig(dev_type),
+                        low_mask, diag_low, low_mask);
+                    infinilm::execution::submit<infini::ops::Add>(
+                        runtime, dev_policy,
+                        infini::ops::Add::DefaultConfig(dev_type),
+                        mask, low_mask, mask);
+                }
+            }
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, dev_policy,
+                infini::ops::Add::DefaultConfig(dev_type),
+                attn_softmax, mask, attn_softmax);
+            infinilm::execution::submit<infini::ops::Softmax>(
+                runtime, dev_policy, softmax_config_,
+                attn_softmax, int64_t{-1},
+                std::optional<infini::ops::DataType>{}, attn_softmax);
+            INFINILM_TRACE_OP(CausalSoftmax, attn_softmax);
+
+            auto out_shape = attn_w->shape();
+            out_shape.back() = head_dim_;
+            auto attn_out_chunk = infinilm::runtime::Tensor::empty(
+                runtime, out_shape, attn_w->dtype());
+            infinilm::execution::submit<infini::ops::Gemm>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                gemm_config_, attn_w, V,
+                std::optional<infinilm::runtime::Tensor>{},
+                std::optional<float>{1.0F}, std::optional<float>{0.0F},
+                std::optional<int>{}, std::optional<int>{}, attn_out_chunk);
+            INFINILM_TRACE_OP(Gemm, attn_out_chunk);
+
+            auto out_chunk = attn_out_chunk
+                                 ->view({1, num_heads_, c, head_dim_})
+                                 ->permute({0, 2, 1, 3})
+                                 ->contiguous(runtime)
+                                 ->view({1, c, num_heads_ * head_dim_});
+            auto proj_chunk = o_proj_->forward(runtime, out_chunk);
+            auto dst = hidden_out_2d->narrow({{0, s0, c}});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, copy_config_, proj_chunk->view({c, hidden_size_}), false, dst);
+        }
+        return hidden_out;
+    }
+
+    // Zero-copy view for single-token decode (seq_len == 1): [B, 1, H, D] has identical layout to [B, H, 1, D]
+    auto Q = (seq_len == 1)
+               ? q_reshaped->view({batch_size * num_kv_heads_, ngroup, head_dim_})
+               : q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
     auto attn_shape = Q->shape();
     attn_shape.back() = kv_len;
-    auto attn_weight = decode_single
+    auto attn_weight = (decode_single && dev_type != infinilm::runtime::Device::Type::kAscend)
                            ? attn_weight_buf_.view(runtime, attn_shape, Q->dtype())
                            : infinilm::runtime::Tensor::empty(runtime, attn_shape, Q->dtype());
 
@@ -473,7 +567,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     // 6. Causal + optional sliding-window mask + Softmax
     auto attn_softmax = attn_weight->view({batch_size * num_heads_, seq_len, kv_len});
-    constexpr auto dev_policy = infinilm::execution::RecordingPolicy::DeviceOnly;
     if (seq_len > 1) {
         if (seq_len > kv_len) {
             throw std::invalid_argument("Gemma4Attention: seq_len exceeds kv_len");
@@ -483,44 +576,33 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         const int64_t diag_hi = cols - rows;
 
         if (!is_sliding_ || vision_spans.empty()) {
-            // Cache the causal (+sliding) mask across prefill calls.
-            const bool cache_valid =
-                prefill_mask_
-                && prefill_mask_seq_len_ == seq_len
-                && prefill_mask_kv_len_ == kv_len
-                && prefill_mask_->dtype() == attn_softmax->dtype();
-            if (!cache_valid) {
-                auto mask = infinilm::runtime::Tensor::empty(
-                    runtime, {seq_len, kv_len}, attn_softmax->dtype());
-                infinilm::execution::submit<infini::ops::Fill>(
-                    runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-                    mask, -std::numeric_limits<double>::infinity(), mask);
-                infinilm::execution::submit<infini::ops::Triu>(
-                    runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
-                    mask, diag_hi + 1, mask);
-                if (is_sliding_ && sliding_window_ > 0) {
-                    const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
-                    if (diag_low >= -rows + 1) {
-                        auto low_mask = infinilm::runtime::Tensor::empty(
-                            runtime, {seq_len, kv_len}, attn_softmax->dtype());
-                        infinilm::execution::submit<infini::ops::Fill>(
-                            runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
-                            low_mask, -std::numeric_limits<double>::infinity(), low_mask);
-                        infinilm::execution::submit<infini::ops::Tril>(
-                            runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
-                            low_mask, diag_low, low_mask);
-                        infinilm::execution::submit<infini::ops::Add>(
-                            runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                            mask, low_mask, mask);
-                    }
+            auto mask = infinilm::runtime::Tensor::empty(
+                runtime, {seq_len, kv_len}, attn_softmax->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                mask, -std::numeric_limits<double>::infinity(), mask);
+            infinilm::execution::submit<infini::ops::Triu>(
+                runtime, dev_policy, infini::ops::Triu::DefaultConfig(dev_type),
+                mask, diag_hi + 1, mask);
+            if (is_sliding_ && sliding_window_ > 0) {
+                const int64_t diag_low = diag_hi - static_cast<int64_t>(sliding_window_);
+                if (diag_low >= -rows + 1) {
+                    auto low_mask = infinilm::runtime::Tensor::empty(
+                        runtime, {seq_len, kv_len}, attn_softmax->dtype());
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, dev_policy, infini::ops::Fill::DefaultConfig(dev_type),
+                        low_mask, -std::numeric_limits<double>::infinity(), low_mask);
+                    infinilm::execution::submit<infini::ops::Tril>(
+                        runtime, dev_policy, infini::ops::Tril::DefaultConfig(dev_type),
+                        low_mask, diag_low, low_mask);
+                    infinilm::execution::submit<infini::ops::Add>(
+                        runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
+                        mask, low_mask, mask);
                 }
-                prefill_mask_ = mask;
-                prefill_mask_seq_len_ = seq_len;
-                prefill_mask_kv_len_ = kv_len;
             }
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, dev_policy, infini::ops::Add::DefaultConfig(dev_type),
-                attn_softmax, prefill_mask_, attn_softmax);
+                attn_softmax, mask, attn_softmax);
         } else {
             auto mask = infinilm::runtime::Tensor::empty(runtime, {seq_len, kv_len}, attn_softmax->dtype());
             infinilm::execution::submit<infini::ops::Fill>(
