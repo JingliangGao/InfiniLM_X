@@ -483,10 +483,14 @@ infinilm::runtime::Tensor Gemma4VisionEncoderLayer::forward(
     auto hidden = gpu_add(runtime, hidden_states, h);
 
     auto f = pre_feedforward_layernorm_->forward(runtime, hidden);
-    // HPCC changes its BF16 GEMM reduction order when the FFN row count
-    // doubles. Keep each projection at its original per-image shape while
-    // attention, residuals and layer norms still share the paired batch.
-    if (image_count == 2 && runtime.device().type() == infinilm::runtime::Device::Type::kMars) {
+    // Doubling the FFN row count can change BF16 rounding on Mars and
+    // MetaX. Keep the per-image GEMM shape while sharing attention and norms.
+    using DeviceType = infinilm::runtime::Device::Type;
+    const auto device = runtime.device().type();
+    const bool split_ffn = image_count == 2
+                        && (device == DeviceType::kMars || device == DeviceType::kMetax)
+                        && f->dtype() == infinilm::runtime::DataType::kBFloat16;
+    if (split_ffn) {
         const size_t rows = f->size(0) / 2;
         for (size_t i = 0; i < image_count; ++i) {
             auto slice = f->narrow({{0, i * rows, rows}});
