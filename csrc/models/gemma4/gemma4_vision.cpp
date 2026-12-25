@@ -485,11 +485,12 @@ infinilm::runtime::Tensor Gemma4VisionEncoderLayer::forward(
     auto f = pre_feedforward_layernorm_->forward(runtime, hidden);
     // Doubling the FFN row count can change BF16 rounding on Mars and
     // MetaX. Keep the per-image GEMM shape while sharing attention and norms.
+    using DeviceType = infinilm::runtime::Device::Type;
     const auto device = runtime.device().type();
-    const bool split_ffn = device == infinilm::runtime::Device::Type::kMars
-                        || (device == infinilm::runtime::Device::Type::kMetax
-                            && f->dtype() == infinilm::runtime::DataType::kBFloat16);
-    if (image_count == 2 && split_ffn) {
+    const bool split_ffn = image_count == 2
+                        && (device == DeviceType::kMars || device == DeviceType::kMetax)
+                        && f->dtype() == infinilm::runtime::DataType::kBFloat16;
+    if (split_ffn) {
         const size_t rows = f->size(0) / 2;
         for (size_t i = 0; i < image_count; ++i) {
             auto slice = f->narrow({{0, i * rows, rows}});
